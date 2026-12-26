@@ -445,6 +445,13 @@ impl App {
         }
 
         out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            c("Подсказка:", CYAN),
+            truncate_visible(&gs.next_goal_hint(), width.saturating_sub(12))
+        ));
+
+        out.push(String::new());
         out.push(section("Журнал", width));
         let start = gs.log.len().saturating_sub(5);
         for line in &gs.log[start..] {
