@@ -53,7 +53,7 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
             .map(|e| e.id)
             .collect();
         for id in ready {
-            if let Ok(_) = gs.hatch_egg(id, now) {
+            if gs.hatch_egg(id, now).is_ok() {
                 report.eggs_hatched += 1;
             }
         }

@@ -193,7 +193,7 @@ pub fn frame(title: &str, lines: &[String], width: usize, border_color: &str) ->
     let mut top = String::new();
     top.push_str(&c("╭─", border_color));
     top.push_str(&title_part);
-    top.push_str(&c(&format!("{}╮", "─".repeat(k)), border_color));
+    top.push_str(&c(format!("{}╮", "─".repeat(k)), border_color));
     out.push(top);
     for line in lines {
         let body = pad_right(
@@ -210,7 +210,7 @@ pub fn frame(title: &str, lines: &[String], width: usize, border_color: &str) ->
     out.push(format!(
         "{}{}{}",
         c("╰", border_color),
-        c(&"─".repeat(inner), border_color),
+        c("─".repeat(inner), border_color),
         c("╯", border_color)
     ));
     out
@@ -218,7 +218,7 @@ pub fn frame(title: &str, lines: &[String], width: usize, border_color: &str) ->
 
 /// Простая горизонтальная линия.
 pub fn rule(width: usize) -> String {
-    c(&"─".repeat(width), DARKGRAY)
+    c("─".repeat(width), DARKGRAY)
 }
 
 /// Заголовок-строка с левым и правым содержимым.

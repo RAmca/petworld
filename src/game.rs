@@ -389,6 +389,15 @@ impl GameState {
     }
 
     pub fn train(&mut self, pet_id: u64) -> Result<String, String> {
+        {
+            let pet = self.pet(pet_id).ok_or("Питомец не найден")?;
+            if pet.asleep {
+                return Err("Спящий питомец не тренируется.".into());
+            }
+            if pet.care.vigor < 15.0 {
+                return Err("Питомец слишком устал.".into());
+            }
+        }
         let inv = &mut self.player.inventory;
         if inv.count(Resource::Food) < 2 || inv.count(Resource::Water) < 2 {
             return Err("Для тренировки нужно 2 еды и 2 воды.".into());
@@ -405,12 +414,6 @@ impl GameState {
             .iter_mut()
             .find(|p| p.id == pet_id)
             .ok_or("Питомец не найден")?;
-        if pet.asleep {
-            return Err("Спящий питомец не тренируется.".into());
-        }
-        if pet.care.vigor < 15.0 {
-            return Err("Питомец слишком устал.".into());
-        }
         let exp = 40 + pet.level * 8;
         pet.care.vigor -= 8.0;
         pet.care.satiety -= 4.0;
@@ -567,14 +570,14 @@ impl GameState {
     }
 
     pub fn use_potion_on(&mut self, pet_id: u64, potion: Potion) -> Result<String, String> {
+        if self.pet(pet_id).is_none() {
+            return Err("Питомец не найден.".into());
+        }
         if self.player.inventory.potion_count(potion) == 0 {
             return Err("Такого зелья нет в запасах.".into());
         }
-        match potion.effect() {
-            PotionEffect::HatchBoost(_) => {
-                return Err("Это зелье применяется к яйцу в инкубаторе.".into())
-            }
-            _ => {}
+        if let PotionEffect::HatchBoost(_) = potion.effect() {
+            return Err("Это зелье применяется к яйцу в инкубаторе.".into());
         }
         self.player.inventory.use_potion(potion);
         self.care_step(pet_id, |p| match potion.effect() {
@@ -656,11 +659,11 @@ impl GameState {
         self.pets.push(pet);
         self.stats.eggs_hatched += 1;
         let mut msg = format!(
-            "Из {} вылупился {} — {} [{}]!",
-            rarity.egg_name(),
+            "Вылупился питомец: {} — {} [{}]! (яйцо: {})",
             name,
             crate::pet::stage_name(2),
-            element.name()
+            element.name(),
+            rarity.egg_name()
         );
         if shiny {
             msg.push_str("\n  ✦ Это блестящая (shiny) особь! Характеристики чуть выше.");
@@ -865,7 +868,14 @@ impl GameState {
         if squad_pets.is_empty() {
             return Err("Сначала соберите отряд (экран «Отряд»).".into());
         }
+        let away = self.pets_on_expedition();
         for p in &squad_pets {
+            if away.contains(&p.id) {
+                return Err(format!(
+                    "{} сейчас в походе и не может драться.",
+                    p.display_name()
+                ));
+            }
             p.can_battle()?;
         }
         let zone = crate::data::ZONES.get(zone_idx).ok_or("Нет такой зоны")?;
@@ -1074,6 +1084,17 @@ impl GameState {
         let kind = EXPEDITIONS.get(kind_idx).ok_or("Нет такого похода")?;
         if dur_idx >= EXPEDITION_DURATIONS.len() {
             return Err("Нет такой длительности".into());
+        }
+        let mut members = members;
+        let mut deduped: Vec<u64> = Vec::new();
+        for id in members.drain(..) {
+            if !deduped.contains(&id) {
+                deduped.push(id);
+            }
+        }
+        let members = deduped;
+        if members.len() > SQUAD_MAX {
+            return Err(format!("В поход идёт не больше {} питомцев.", SQUAD_MAX));
         }
         let busy = self.pets_on_expedition();
         let mut msg_names = Vec::new();
@@ -1330,7 +1351,7 @@ mod tests {
         let now = gs.eggs[0].ready_at + 1;
         let id = gs.eggs[0].id;
         let msg = gs.hatch_egg(id, now).unwrap();
-        assert!(msg.contains("вылупился"));
+        assert!(msg.contains("Вылупился"));
         assert_eq!(gs.pets.len(), 1);
         assert!(gs.eggs.is_empty());
     }
@@ -1517,6 +1538,6 @@ mod tests {
                 let _ = gs.claim_expedition(id, now + 20_000);
             }
         }
-        assert!(gs.pets.len() >= 1);
+        assert!(!gs.pets.is_empty());
     }
 }

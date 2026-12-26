@@ -78,7 +78,7 @@ cargo build --release
 
 ```bash
 petworld --help              # справка
-petworld --new               # начать заново, не трогая сохранение
+petworld --new               # начать заново (старое сохранение → .bak)
 petworld --save my.save      # свой путь к сохранению
 petworld --no-color          # без ANSI-цветов (для логов и скриншотов)
 petworld --no-clear          # не очищать экран между командами
@@ -363,7 +363,7 @@ examples/
 ### Проверки
 
 ```bash
-cargo test                     # 106 тестов: юниты + сценарии
+cargo test                     # 109 тестов: юниты + сценарии
 cargo run --release -- --self-test 1000   # случайный прогон на 1000 шагов
 cargo run --release --example balance     # таблица побед по зонам
 cargo run --release --example art         # арт всех стадий

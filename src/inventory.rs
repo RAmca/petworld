@@ -28,8 +28,10 @@ impl Default for Inventory {
 
 impl Inventory {
     pub fn starting() -> Inventory {
-        let mut inv = Inventory::default();
-        inv.coins = 200;
+        let mut inv = Inventory {
+            coins: 200,
+            ..Inventory::default()
+        };
         inv.res[Resource::Food.idx()] = 8;
         inv.res[Resource::Water.idx()] = 8;
         inv.res[Resource::Herb.idx()] = 2;

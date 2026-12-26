@@ -217,7 +217,7 @@ fn ui_renders_all_screens_without_panic() {
     let mut gs = fresh_game();
     let fire = add_pet(&mut gs, Element::Fire, 12, 3);
     let water = add_pet(&mut gs, Element::Water, 20, 4);
-    let _dark = add_pet(&mut gs, Element::Dark, 24, 4);
+    let dark = add_pet(&mut gs, Element::Dark, 24, 4);
     gs.squads[0].members = vec![fire, water];
     gs.player.inventory.add(Resource::Crystal, 4);
     gs.player.inventory.add(Resource::Essence, 6);
@@ -234,7 +234,7 @@ fn ui_renders_all_screens_without_panic() {
         laid_at: laid,
         ready_at: laid + 600,
     });
-    gs.start_expedition(0, 0, vec![fire], gs.last_tick).unwrap();
+    gs.start_expedition(0, 0, vec![dark], gs.last_tick).unwrap();
     gs.shop.ensure_fresh(gs.last_tick);
 
     let screens = vec![
@@ -359,4 +359,37 @@ fn rare_expeditions_can_find_artifacts() {
         "реликвии не должны падать слишком часто: {}",
         found
     );
+}
+
+#[test]
+fn failed_training_does_not_spend_resources() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Fire, 5, 2);
+    gs.pets[0].asleep = true;
+    let food = gs.player.inventory.count(Resource::Food);
+    let water = gs.player.inventory.count(Resource::Water);
+    let coins = gs.player.inventory.coins;
+    assert!(gs.train(id).is_err());
+    assert_eq!(gs.player.inventory.count(Resource::Food), food);
+    assert_eq!(gs.player.inventory.count(Resource::Water), water);
+    assert_eq!(gs.player.inventory.coins, coins);
+}
+
+#[test]
+fn expedition_members_are_deduplicated() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Water, 8, 3);
+    gs.start_expedition(0, 0, vec![id, id, id], gs.last_tick)
+        .unwrap();
+    assert_eq!(gs.expeditions[0].members.len(), 1);
+}
+
+#[test]
+fn pet_in_expedition_cannot_fight() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Earth, 8, 3);
+    gs.squad_add(id).unwrap();
+    gs.start_expedition(0, 0, vec![id], gs.last_tick).unwrap();
+    let err = gs.start_battle(0, false, gs.last_tick).unwrap_err();
+    assert!(err.contains("поход"), "сообщение: {}", err);
 }

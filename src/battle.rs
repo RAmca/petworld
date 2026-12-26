@@ -797,7 +797,7 @@ impl Battle {
 
 /// Редкость яйца: `luck` повышает шансы (например, у боссов).
 pub fn roll_rarity(rng: &mut Rng, luck: f32) -> Rarity {
-    let mut weights = vec![
+    let mut weights = [
         Rarity::Common.egg_weight() as f32,
         Rarity::Rare.egg_weight() as f32 * luck,
         Rarity::Epic.egg_weight() as f32 * luck,

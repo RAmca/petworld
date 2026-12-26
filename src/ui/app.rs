@@ -84,15 +84,36 @@ impl App {
             if self.autosave {
                 let _ = save_game(&self.gs, &self.save_path);
             }
+            let mut stdout = io::stdout();
             if self.clear_screen {
-                print!("\x1b[2J\x1b[H");
+                if let Err(err) = write!(stdout, "\x1b[2J\x1b[H") {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
             }
-            println!("{}", self.render());
+            if let Err(err) = writeln!(stdout, "{}", self.render()) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(err);
+            }
             if !self.running {
                 break;
             }
-            print!("\n {} ", c("›", CYAN));
-            io::stdout().flush()?;
+            if let Err(err) = write!(stdout, "\n {} ", c("›", CYAN)) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if let Err(err) = stdout.flush() {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(err);
+            }
             let mut line = String::new();
             if io::stdin().read_line(&mut line)? == 0 {
                 break;
@@ -337,17 +358,19 @@ impl App {
                 crate::pet::Mood::Asleep => CYAN,
                 crate::pet::Mood::Hateful => MAGENTA,
             };
+            let index = c(format!("[{}]", i + 1), DARKGRAY);
+            let element_cell = format!(
+                "{} {}",
+                c(pet.element().symbol(), pet.element().color()),
+                bar(pet.care.average(), 100.0, 8, GREEN)
+            );
             out.push(format!(
                 "{} {} {} {} {}",
-                c(&format!("[{}]", i + 1), DARKGRAY),
+                index,
                 pad_right(&c(pet.display_name(), pet.element().color()), 20),
                 pad_right(&format!("ур.{:>2}", pet.level), 7),
                 pad_right(&c(mood.name(), mood_color), 12),
-                format!(
-                    "{} {}",
-                    c(pet.element().symbol(), pet.element().color()),
-                    bar(pet.care.average(), 100.0, 8, GREEN)
-                )
+                element_cell
             ));
         }
         if gs.pets.len() > 6 {
@@ -355,7 +378,7 @@ impl App {
         }
         if ready > 0 {
             out.push(c(
-                &format!(
+                format!(
                     "✦ {} готов{} к эволюции",
                     plural(ready as u64, "питомец", "питомца", "питомцев"),
                     if ready == 1 { "" } else { "ы" }
@@ -451,17 +474,19 @@ impl App {
         let busy = gs.pets_on_expedition();
         for (i, pet) in gs.pets.iter().enumerate() {
             let mark = if busy.contains(&pet.id) { "⛺" } else { " " };
+            let index = c(format!("[{}]", i + 1), DARKGRAY);
+            let details = format!(
+                "ур.{:<2} {} {}",
+                pet.level,
+                pad_right(&format!("[{}]", pet.element().symbol()), 6),
+                pad_right(&c(stage_name(pet.stage), GRAY), 16)
+            );
             out.push(format!(
                 "{} {} {} {}",
-                c(&format!("[{}]", i + 1), DARKGRAY),
+                index,
                 mark,
                 pad_right(&c(pet.display_name(), pet.element().color()), 22),
-                format!(
-                    "ур.{:<2} {} {}",
-                    pet.level,
-                    pad_right(&format!("[{}]", pet.element().symbol()), 6),
-                    pad_right(&c(stage_name(pet.stage), GRAY), 16)
-                )
+                details
             ));
             out.push(format!(
                 "     {} {}  {} {}  {} {}",
@@ -558,6 +583,7 @@ impl App {
                 c(format!("{:.0}", pet.bond), PINK)
             )
         };
+        let defense = format!("{} {}", c("ЗАЩ", GRAY), cyan(st.def));
         out.push(format!(
             "{}   {} {}   {} {}   {}",
             relationship,
@@ -565,7 +591,7 @@ impl App {
             green(st.hp),
             c("АТК", GRAY),
             orange(st.atk),
-            format!("{} {}", c("ЗАЩ", GRAY), cyan(st.def))
+            defense
         ));
         if pet.is_ready_to_evolve() {
             let (cr, es) = pet.evolution_cost();
@@ -577,7 +603,7 @@ impl App {
                 cost.push(plural(es as u64, "эссенция", "эссенции", "эссенции"));
             }
             out.push(c(
-                &format!(
+                format!(
                     "✦ Готов к эволюции! Нужно: {}. Команда «e».",
                     if cost.is_empty() {
                         "ничего".to_string()
@@ -590,7 +616,7 @@ impl App {
         }
         if pet.hate {
             out.push(c(
-                &format!(
+                format!(
                     "▼ Ненавидит: шанс своеволия {:.0}%. В походах — своя добыча.",
                     pet.chaos_chance() * 100.0
                 ),
@@ -611,7 +637,7 @@ impl App {
             let cost = format!("{}эн", def.cost);
             out.push(format!(
                 "{} {} {} {}",
-                c(&format!("u{}", i + 1), DARKGRAY),
+                c(format!("u{}", i + 1), DARKGRAY),
                 pad_right(&c(def.name, def.element.color()), 24),
                 pad_right(&format!("ур.{}", inst.level), 6),
                 dim(format!("сила ×{:.2} · {}", inst.power_mult(), cost))
@@ -766,7 +792,7 @@ impl App {
             } else if pet.sick {
                 c("болеет", RED)
             } else {
-                dim(&pet.stage_label())
+                dim(pet.stage_label())
             };
             out.push(format!(
                 "{} {} {} {} {}",
@@ -929,12 +955,13 @@ impl App {
         } else {
             RED
         };
+        let hp_text = format!("{}/{}", active.hp.max(0), active.max_hp);
         out.push(format!(
             "{} {} {} {}",
             c("Ваш ход:", GRAY),
             c(&active.name, active.element.color()),
             bar(active.hp as f32, active.max_hp as f32, 16, hp_color),
-            format!("{}/{}", active.hp.max(0), active.max_hp)
+            hp_text
         ));
         out.push(format!(
             "{} {}   {} {}",
@@ -956,11 +983,11 @@ impl App {
         for (i, member) in battle.squad.iter().enumerate() {
             let label = format!("{} {}", i + 1, member.name);
             if !member.alive() {
-                squad_line.push_str(&c(&format!("{}✖ ", label), DARKGRAY));
+                squad_line.push_str(&c(format!("{}✖ ", label), DARKGRAY));
             } else if i == battle.active {
-                squad_line.push_str(&c(&format!("{}● ", label), GREEN));
+                squad_line.push_str(&c(format!("{}● ", label), GREEN));
             } else {
-                squad_line.push_str(&dim(&format!("{}○ ", label)));
+                squad_line.push_str(&dim(format!("{}○ ", label)));
             }
         }
         out.push(format!("{} {}", c("Отряд:", GRAY), squad_line));
@@ -1045,7 +1072,7 @@ impl App {
                     out.push(format!("{} {}", c("Добыча:", GRAY), loot.join(", ")));
                 }
                 if let Some(rarity) = rewards.egg {
-                    out.push(c(&format!("Найдено яйцо: {}!", rarity.egg_name()), GOLD));
+                    out.push(c(format!("Найдено яйцо: {}!", rarity.egg_name()), GOLD));
                 }
             }
             out.push(String::new());
@@ -1112,7 +1139,7 @@ impl App {
             out.push(format!(
                 "{} {} {}",
                 c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(*label, 10),
+                pad_right(label, 10),
                 dim(format!("награда ×{:.1}", EXPEDITION_DURATIONS[i].1))
             ));
         }
@@ -1270,7 +1297,7 @@ impl App {
                 if ready {
                     c("готово!", GREEN)
                 } else {
-                    format!("{}", fmt_len(egg.time_left(now)))
+                    fmt_len(egg.time_left(now)).to_string()
                 }
             ));
             out.push(format!(
@@ -2060,7 +2087,7 @@ fn section(title: &str, width: usize) -> String {
         "{}{}{}",
         c("┄┄", DARKGRAY),
         c(&label, CYAN),
-        c(&"┄".repeat(fill), DARKGRAY)
+        c("┄".repeat(fill), DARKGRAY)
     )
 }
 

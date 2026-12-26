@@ -22,7 +22,7 @@ PetWorld — тамагочи-RPG в терминале.
 
 Опции:
   --save <путь>   путь к файлу сохранения (по умолчанию ./save/petworld.save)
-  --new           начать новую игру, не загружая сохранение
+  --new           начать новую игру (старое сохранение уйдёт в .bak)
   --no-color      отключить ANSI-цвета
   --no-clear      не очищать экран между командами
   --demo          напечатать примеры экранов и выйти
@@ -99,8 +99,7 @@ fn run() -> Result<(), String> {
     }
 
     if demo {
-        print_demo();
-        return Ok(());
+        return print_demo();
     }
 
     // --- загрузка или новая игра ---
@@ -122,6 +121,11 @@ fn run() -> Result<(), String> {
         }
         gs
     } else {
+        if save_exists(&save_path) {
+            let backup = save_path.with_extension("bak");
+            std::fs::copy(&save_path, &backup)
+                .map_err(|e| format!("не удалось сделать резервную копию: {}", e))?;
+        }
         let gs = GameState::new("Странник");
         save_game(&gs, &save_path)?;
         gs
@@ -134,19 +138,39 @@ fn run() -> Result<(), String> {
 }
 
 fn run_self_test(steps: u64) -> Result<(), String> {
-    println!("Автотест: {} шагов…", steps);
     let report = petworld::sim::run_selftest(steps, 12345)?;
-    println!("Шагов: {}", report.steps);
-    println!("Боёв: {} (побед: {})", report.battles, report.battles_won);
-    println!("Походов: {}", report.expeditions);
-    println!("Вылуплено яиц: {}", report.eggs_hatched);
-    println!("Эволюций: {}", report.evolutions);
-    println!(
-        "Питомцев: {} (макс. уровень {}, макс. стадия {}), яиц: {}",
-        report.pets, report.max_level, report.max_stage, report.eggs
+    let text = format!(
+        "Автотест: {} шагов…\n\
+         Шагов: {}\n\
+         Боёв: {} (побед: {})\n\
+         Походов: {}\n\
+         Вылуплено яиц: {}\n\
+         Эволюций: {}\n\
+         Питомцев: {} (макс. уровень {}, макс. стадия {}), яиц: {}\n\
+         Монет: {}\n",
+        steps,
+        report.steps,
+        report.battles,
+        report.battles_won,
+        report.expeditions,
+        report.eggs_hatched,
+        report.evolutions,
+        report.pets,
+        report.max_level,
+        report.max_stage,
+        report.eggs,
+        report.coins
     );
-    println!("Монет: {}", report.coins);
-    Ok(())
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("вывод: {}", err)),
+    }
 }
 
 // ------------------------------------------------------------ демо-режим ---
@@ -285,15 +309,25 @@ fn demo_state() -> GameState {
     gs
 }
 
-fn print_demo() {
+fn print_demo() -> Result<(), String> {
     let mut gs = demo_state();
     let mut frames = App::demo_frames(&gs);
     if let Some(frame) = battle_frame(&mut gs) {
         frames.push(("Бой".to_string(), frame));
     }
+    let mut text = String::new();
     for (title, frame) in frames {
-        println!("\n===== {} =====\n", title);
-        println!("{}", frame);
+        text.push_str(&format!("\n===== {} =====\n\n{}\n", title, frame));
+    }
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("вывод: {}", err)),
     }
 }
 
