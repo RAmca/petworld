@@ -39,6 +39,10 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
         gs.player.inventory.add(Resource::Food, 5);
         gs.player.inventory.add(Resource::Water, 5);
     }
+    gs.player.inventory.add(Resource::Core, 20);
+    if std::env::var("SIM_DEBUG").is_ok() {
+        eprintln!("start cores: {}", gs.player.inventory.count(Resource::Core));
+    }
 
     for step in 0..steps {
         now += 120 + (rng.range(0, 300) as u64);
@@ -139,7 +143,16 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
                     let _ = gs.train(pid);
                 }
                 5 => {
-                    let _ = gs.evolve_pet(pid);
+                    if let Err(e) = gs.evolve_pet_at(pid, None, now) {
+                        if std::env::var("SIM_DEBUG").is_ok() {
+                            eprintln!(
+                                "evolve {}: {} (cores {})",
+                                pid,
+                                e,
+                                gs.player.inventory.count(Resource::Core)
+                            );
+                        }
+                    }
                 }
                 6 => {
                     let idx = rng.pick_index(gs.pet(pid).map(|p| p.abilities.len()).unwrap_or(0));

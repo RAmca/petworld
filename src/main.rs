@@ -22,7 +22,7 @@ PetWorld — тамагочи-RPG в терминале.
 
 Опции:
   --save <путь>   путь к файлу сохранения (по умолчанию ./save/petworld.save)
-  --new           начать новую игру (старое сохранение уйдёт в .bak)
+  --new           начать новую игру в профиле (старое сохранение → .bak)
   --no-color      отключить ANSI-цвета
   --no-clear      не очищать экран между командами
   --classic       обычный построчный ввод (без мыши и мгновенных клавиш)
@@ -31,7 +31,9 @@ PetWorld — тамагочи-RPG в терминале.
   -h, --help      эта справка
   -V, --version   версия
 
-Внутри игры: цифры — выбор, буквы — действия, «?» — помощь, «q» — выход.
+При запуске показывается меню: продолжить, профили (три сохранения в save/),
+проверка обновлений на GitHub. Внутри игры: цифры — выбор, буквы — действия,
+«?» — помощь, «q» — выход.
 Прогресс сохраняется автоматически после каждой команды.
 ";
 
@@ -48,6 +50,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut save_path = default_save_path();
+    let mut explicit_save = false;
     let mut fresh = false;
     let mut demo = false;
     let mut self_test: Option<u64> = None;
@@ -70,6 +73,7 @@ fn run() -> Result<(), String> {
                 i += 1;
                 let path = args.get(i).ok_or("--save требует путь к файлу")?;
                 save_path = PathBuf::from(path);
+                explicit_save = true;
             }
             "--new" => fresh = true,
             "--demo" => demo = true,
@@ -103,6 +107,25 @@ fn run() -> Result<(), String> {
 
     if demo {
         return print_demo();
+    }
+
+    // --- стартовое меню и выбор профиля ---
+    let save_dir = PathBuf::from("save");
+    let interactive = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
+    if !explicit_save {
+        save_path = if interactive && !fresh {
+            match petworld::start::run(&save_dir, !classic && petworld::ui::tui::supported()) {
+                Some(path) => path,
+                None => return Ok(()),
+            }
+        } else if fresh {
+            petworld::start::profile_path(&save_dir, petworld::start::last_profile(&save_dir))
+        } else {
+            petworld::start::profile_path(&save_dir, 1)
+        };
     }
 
     // --- загрузка или новая игра ---
@@ -284,6 +307,11 @@ fn demo_state() -> GameState {
         shiny: false,
         laid_at: now - 1800,
         ready_at: now + 600,
+        sex: petworld::pet::Sex::Female,
+        lineage: 0.0,
+        parents: None,
+        parent_names: None,
+        barren: false,
     });
     let egg_b = gs.new_id();
     gs.eggs.push(Egg {
@@ -294,6 +322,11 @@ fn demo_state() -> GameState {
         shiny: true,
         laid_at: now - 200,
         ready_at: now + 4200,
+        sex: petworld::pet::Sex::Male,
+        lineage: 0.05,
+        parents: None,
+        parent_names: None,
+        barren: false,
     });
 
     let exp1 = gs.new_id();

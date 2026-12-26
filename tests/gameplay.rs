@@ -53,6 +53,9 @@ fn egg_to_battle_to_expedition_to_save() {
         gs.train(pet_id).unwrap();
     }
     assert!(gs.pets[0].level >= 4, "должен докачаться до эволюции");
+    gs.pets[0].battles_won = 3;
+    gs.pets[0].born_at = now.saturating_sub(6 * 3600);
+    gs.player.inventory.add(Resource::Core, 10);
     gs.evolve_pet(pet_id).unwrap();
     assert_eq!(gs.pets[0].stage, 3);
 
@@ -101,21 +104,22 @@ fn egg_to_battle_to_expedition_to_save() {
 #[test]
 fn hate_path_changes_everything() {
     let mut gs = fresh_game();
-    let id = add_pet(&mut gs, Element::Light, 10, 2);
+    let id = add_pet(&mut gs, Element::Light, 10, 3);
     {
         let pet = gs.pet_mut(id).unwrap();
-        pet.hate_meter = 70.0;
+        pet.care.satiety = 5.0;
+        pet.care.hydration = 5.0;
+        pet.care.hygiene = 5.0;
+        pet.care.joy = 10.0;
+        pet.neglect_secs = pet.hate_trigger_secs as f64 + 1.0;
         pet.bond = 10.0;
-        pet.care.joy = 15.0;
     }
-    let msg = gs.evolve_pet(id).unwrap();
-    assert!(msg.contains("Путь ненависти"), "сообщение: {}", msg);
+    let start = gs.last_tick;
+    gs.tick(start + 3600);
     let pet = gs.pet(id).unwrap();
-    assert!(pet.hate);
+    assert!(pet.hate, "запущение должно уводить в злую ветку");
     assert!(pet.knows("light_hate"));
     assert!(pet.chaos_chance() > 0.0);
-    assert!(pet.disobey_chance() >= 0.0);
-    // имя из тёмной ветки
     assert_eq!(pet.display_name(), "Меркнущий");
 }
 
@@ -234,6 +238,11 @@ fn ui_renders_all_screens_without_panic() {
         shiny: true,
         laid_at: laid,
         ready_at: laid + 600,
+        sex: petworld::pet::Sex::Female,
+        lineage: 0.0,
+        parents: None,
+        parent_names: None,
+        barren: false,
     });
     gs.start_expedition(0, 0, vec![dark], gs.last_tick).unwrap();
     gs.shop.ensure_fresh(gs.last_tick);
@@ -466,6 +475,9 @@ fn legendary_pet_chooses_light_branch() {
     let id = add_species(&mut gs, "light_sun", 20, 4);
     gs.player.inventory.add(Resource::Crystal, 20);
     gs.player.inventory.add(Resource::Essence, 20);
+    gs.player.inventory.add(Resource::Core, 30);
+    gs.pets[0].battles_won = 20;
+    gs.pets[0].born_at = gs.last_tick.saturating_sub(40 * 3600);
     assert!(gs.evolution_needs_choice(id));
     assert!(gs.evolve_pet(id).is_err(), "нужен выбор ветки");
     let options = gs.branch_options(id);
@@ -539,6 +551,11 @@ fn ui_renders_altar_branch_and_all_new_screens() {
         shiny: false,
         laid_at: laid,
         ready_at: laid + 3600,
+        sex: petworld::pet::Sex::Female,
+        lineage: 0.0,
+        parents: None,
+        parent_names: None,
+        barren: false,
     });
     gs.event = Some(petworld::events::WorldEvent {
         kind: 0,
@@ -578,4 +595,113 @@ fn ui_renders_altar_branch_and_all_new_screens() {
     assert!(app.gs.event.is_some());
     let _ = b;
     fmt::set_color(true);
+}
+
+fn adult(gs: &mut GameState, element: Element, sex: petworld::pet::Sex) -> u64 {
+    let id = add_pet(gs, element, 20, 4);
+    let born = gs.last_tick.saturating_sub(40 * 3600);
+    if let Some(p) = gs.pet_mut(id) {
+        p.sex = sex;
+        p.born_at = born;
+    }
+    id
+}
+
+#[test]
+fn altar_needs_opposite_sexes() {
+    let mut gs = fresh_game();
+    let a = adult(&mut gs, Element::Fire, petworld::pet::Sex::Male);
+    let b = adult(&mut gs, Element::Water, petworld::pet::Sex::Male);
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    let err = gs.breed(a, b, gs.last_tick).unwrap_err();
+    assert!(err.contains("разнопол"), "{}", err);
+}
+
+#[test]
+fn altar_forbids_parents_siblings_and_third_child() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add(Resource::Crystal, 200);
+    gs.player.inventory.add(Resource::Essence, 200);
+    let father = adult(&mut gs, Element::Fire, petworld::pet::Sex::Male);
+    let mother = adult(&mut gs, Element::Water, petworld::pet::Sex::Female);
+    let now = gs.last_tick;
+
+    // родитель и ребёнок
+    let child = adult(&mut gs, Element::Earth, petworld::pet::Sex::Female);
+    if let Some(p) = gs.pet_mut(child) {
+        p.parents = Some((father, mother));
+    }
+    let err = gs.breed(father, child, now).unwrap_err();
+    assert!(err.contains("родитель"), "{}", err);
+
+    // брат и сестра
+    let sibling = adult(&mut gs, Element::Air, petworld::pet::Sex::Male);
+    if let Some(p) = gs.pet_mut(sibling) {
+        p.parents = Some((father, mother));
+    }
+    let err = gs.breed(sibling, child, now).unwrap_err();
+    assert!(err.contains("брат"), "{}", err);
+
+    // двое детей на пару — и всё
+    gs.eggs.clear();
+    gs.breed(father, mother, now).unwrap();
+    let after_first = gs.breeding_ready_at;
+    gs.breed(father, mother, after_first).unwrap();
+    let err = gs
+        .breed(
+            father,
+            mother,
+            after_first + petworld::game::BREED_COOLDOWN + 1,
+        )
+        .unwrap_err();
+    assert!(err.contains("двух детей"), "{}", err);
+}
+
+#[test]
+fn barren_egg_hatches_into_nothing() {
+    let mut gs = fresh_game();
+    let egg_id = gs.new_id();
+    gs.eggs.push(petworld::egg::Egg {
+        id: egg_id,
+        rarity: petworld::data::Rarity::Rare,
+        species: 3,
+        ivs: [3, 3, 3, 3],
+        shiny: false,
+        laid_at: gs.last_tick,
+        ready_at: gs.last_tick,
+        sex: petworld::pet::Sex::Female,
+        lineage: 0.0,
+        parents: None,
+        parent_names: None,
+        barren: true,
+    });
+    let id = gs.eggs[0].id;
+    let msg = gs.hatch_egg(id, gs.last_tick).unwrap();
+    assert!(msg.contains("пустым"), "{}", msg);
+    assert!(gs.pets.is_empty());
+}
+
+#[test]
+fn children_inherit_lineage() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add(Resource::Crystal, 50);
+    gs.player.inventory.add(Resource::Essence, 50);
+    let a = adult(&mut gs, Element::Light, petworld::pet::Sex::Male);
+    let b = adult(&mut gs, Element::Love, petworld::pet::Sex::Female);
+    if let Some(p) = gs.pet_mut(a) {
+        p.lineage = 0.1;
+    }
+    if let Some(p) = gs.pet_mut(b) {
+        p.lineage = 0.2;
+    }
+    gs.breed(a, b, gs.last_tick).unwrap();
+    let egg = gs.eggs.last().unwrap();
+    assert!(
+        (egg.lineage - 0.19).abs() < 0.001,
+        "lineage {}",
+        egg.lineage
+    );
+    assert!(egg.parents.is_some());
+    assert!(egg.parent_names.is_some());
 }

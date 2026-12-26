@@ -201,9 +201,10 @@ impl App {
     fn header(&self, width: usize) -> String {
         let inv = &self.gs.player.inventory;
         let left = format!(
-            "{} {}",
+            "{} {} · {}",
             c("✦ PETWORLD", GOLD),
-            dim(format!("v{}", env!("CARGO_PKG_VERSION")))
+            dim(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            c(&self.gs.player.name, WHITE)
         );
         let right = if width >= 72 {
             format!(
@@ -249,7 +250,7 @@ impl App {
                 vec!["цифры — вкл/выкл питомца · [a] отряд · [c] имя отряда · [b] назад"]
             }
             Screen::Zones => {
-                vec!["[1-9] бой · [w] босс зоны (иногда редкий) · [r] вызвать редкого · [b] назад"]
+                vec!["[1-9] бой (босс выходит сам) · [b] назад · [m] меню"]
             }
             Screen::Battle => {
                 if self
@@ -426,8 +427,23 @@ impl App {
                 crate::pet::Mood::Hateful => MAGENTA,
             };
             let index = c(format!("[{}]", i + 1), DARKGRAY);
+            let stars = match pet.species().rarity {
+                crate::data::Rarity::Common => "",
+                crate::data::Rarity::Rare => "✦",
+                crate::data::Rarity::Epic => "✦✦",
+                crate::data::Rarity::Legendary => "★",
+            };
             let element_cell = format!(
-                "{} {}",
+                "{} {} {} {}",
+                c(stars, pet.species().rarity.color()),
+                c(
+                    pet.sex.symbol(),
+                    if pet.sex == crate::pet::Sex::Female {
+                        PINK
+                    } else {
+                        BLUE
+                    }
+                ),
                 c(pet.element().symbol(), pet.element().color()),
                 bar(pet.care.average(), 100.0, 8, GREEN)
             );
@@ -629,6 +645,23 @@ impl App {
             c(pet.level.to_string(), WHITE),
             MAX_LEVEL
         ));
+        right.push(format!(
+            "{} · {} {} · {}",
+            c(pet.species().rarity.name(), pet.species().rarity.color()),
+            c(
+                pet.sex.symbol(),
+                if pet.sex == crate::pet::Sex::Female {
+                    PINK
+                } else {
+                    BLUE
+                }
+            ),
+            c(pet.sex.name(), GRAY),
+            c(
+                format!("наследие {:+.0}%", pet.lineage * 100.0),
+                if pet.lineage > 0.0 { GOLD } else { DARKGRAY }
+            )
+        ));
         let need = exp_needed(pet.level);
         right.push(format!(
             "{} {} {}",
@@ -679,26 +712,54 @@ impl App {
             orange(st.atk),
             defense
         ));
-        if pet.is_ready_to_evolve() {
-            let (cr, es) = pet.evolution_cost();
-            let mut cost = Vec::new();
-            if cr > 0 {
-                cost.push(plural(cr as u64, "кристалл", "кристалла", "кристаллов"));
+        if pet.stage < crate::pet::MAX_STAGE {
+            let now = now_secs();
+            if let Some((req, _)) = pet.evolution_progress(now) {
+                let age = pet.age_secs(now);
+                let age_ok = age >= req.age_secs;
+                let combat_ok = pet.battles_won >= req.wins_or_expedition
+                    || pet.expedition_secs >= req.expedition_secs;
+                let lvl_ok = pet.level >= req.level;
+                let cores = self.gs.player.inventory.count(Resource::Core);
+                let cores_ok = cores >= req.cores;
+                let mark = |ok: bool| if ok { c("✓", GREEN) } else { c("✗", RED) };
+                out.push(String::new());
+                out.push(section("Путь эволюции", width));
+                out.push(format!(
+                    "  {} возраст {} / {}",
+                    mark(age_ok),
+                    crate::time::fmt_len(age),
+                    crate::time::fmt_len(req.age_secs)
+                ));
+                out.push(format!(
+                    "  {} опыт: побед {} / {} или походов {} / {}",
+                    mark(combat_ok),
+                    pet.battles_won,
+                    req.wins_or_expedition,
+                    crate::time::fmt_len(pet.expedition_secs),
+                    crate::time::fmt_len(req.expedition_secs)
+                ));
+                out.push(format!(
+                    "  {} уровень {} / {}",
+                    mark(lvl_ok),
+                    pet.level,
+                    req.level
+                ));
+                out.push(format!(
+                    "  {} ядра роста {} / {}",
+                    mark(cores_ok),
+                    cores,
+                    req.cores
+                ));
+                if let Some((pa, pb)) = &pet.parent_names {
+                    out.push(dim(format!("  Родители: {} и {}", pa, pb)));
+                } else if pet.lineage > 0.0 {
+                    out.push(dim("  Рождён в алтаре, но имена родителей стёрлись."));
+                }
+                if age_ok && combat_ok && lvl_ok && cores_ok {
+                    out.push(c("  ✦ Всё готово! Команда «e».", GOLD));
+                }
             }
-            if es > 0 {
-                cost.push(plural(es as u64, "эссенция", "эссенции", "эссенции"));
-            }
-            out.push(c(
-                format!(
-                    "✦ Готов к эволюции! Нужно: {}. Команда «e».",
-                    if cost.is_empty() {
-                        "ничего".to_string()
-                    } else {
-                        cost.join(" и ")
-                    }
-                ),
-                GOLD,
-            ));
         }
         if pet.hate {
             out.push(c(
@@ -922,12 +983,17 @@ impl App {
             };
             let status = if locked {
                 c(format!("нужен ур.{}", zone.req_level), RED)
-            } else if rare_done {
-                c("редкий босс повержен ✓", GOLD)
+            } else if rare_done && boss_done {
+                c("все боссы повержены ✓", GREEN)
             } else if boss_done {
-                c(format!("редкий босс ур.{}", rare_level), ORANGE)
+                c("обычный босс повержен · редкий где-то рядом", ORANGE)
+            } else if rare_done {
+                c("редкий босс повержен · обычный ждёт", YELLOW)
             } else {
-                c(format!("боссы ур.{} и {}", boss_level, rare_level), YELLOW)
+                c(
+                    format!("боссы ур.{} и {} · выходят сами", boss_level, rare_level),
+                    YELLOW,
+                )
             };
             out.push(format!(
                 "{} {} {} {}",
@@ -946,7 +1012,7 @@ impl App {
             ));
         }
         out.push(dim(
-            "Обычный бой: номер зоны. Босс: «w номер зоны» (например, w 1).",
+            "Боссы не выбираются: во время обычного боя есть шанс, что из тени выйдет босс.",
         ));
         out
     }
@@ -1517,37 +1583,37 @@ impl App {
         let mut out = Vec::new();
         out.push(section("Как играть", width));
         for line in [
-            "Цель: вырастить коллекцию питомцев, собрать отряды и пройти все зоны.",
+            "Цель: собрать коллекцию из ста видов, вырастить легендарных питомцев",
+            "и пройти тридцать локаций.",
             "",
-            "1. Яйца. Яйцо высиживается в реальном времени. Готовое яйцо вылупляется",
-            "   в питомца: вид и характеристики определяются случаем — это гача.",
-            "2. Уход. Сытость, жажда, настроение, чистота и бодрость падают по часам.",
-            "   Запущенный питомец болеет, злится и может уйти в эволюцию ненависти.",
-            "3. Отряд. До трёх питомцев. В бою действует один, остальные ждут смены.",
-            "4. Бои. Ресурсы и опыт — на boost способностей и уровни.",
-            "5. Походы. Еда, вода, травы, руда, кристаллы, а иногда яйца и зелья.",
-            "6. Эволюции. Их пять стадий: яйцо → младенец → подросток →",
-            "   в рассвете сил → прайм-форма. Каждая даёт новый приём.",
-            "7. Ненависть. Если плохо заботиться и наказывать питомца, он уйдёт в",
-            "   тёмную ветку: другие имена, приёмы и добыча, но своеволие в бою.",
-            "8. События. Иногда мир устраивает дождь, полнолуние или жару.",
-            "   Стихии события бьют сильнее, получают больше опыта, быстрее",
-            "   восстанавливают энергию, а яйца чаще дают их питомцев.",
-            "9. Алтарь. Скрещивание двух взрослых питомцев даёт яйцо, а ритуал",
-            "   стихии вызывает событие нужной стихии на 25 минут.",
-            "10. Магазин. Часовые и дневные товары, а также скупка ресурсов.",
-            "   Цены на скупку тоже меняются каждый час и день.",
-            "11. Реликвии. Редкие находки из руин и трофеи боссов. Надеваются на",
-            "   питомца (по одной), дают проценты к характеристикам и криту.",
-            "   Это и есть билдостроение: стихия + приёмы + реликвия + отряд.",
+            "1. Яйца — большая редкость. Градации: обычное, редкое, древнее,",
+            "   звёздное. Внутри может оказаться любой вид: шанс зависит от его",
+            "   собственной редкости и градации яйца. В инкубаторе всего три места.",
+            "2. Уход. Сытость, жажда, настроение, чистота, бодрость, здоровье падают",
+            "   по реальному времени. Долгое запущение (3-4 дня) делает питомца злым.",
+            "3. Отряд. До трёх питомцев, до пяти отрядов. Пол питомца нужен для алтаря.",
+            "4. Бои. Мобы и боссы дают опыт, монеты, ресурсы и ядра роста. Босс",
+            "   не выбирается — он сам выходит из тени во время обычного боя.",
+            "5. Походы. Еда, вода, травы, руда, кристаллы, зелья, яйца и реликвии.",
+            "6. Эволюции. Пять стадий: яйцо → младенец → подросток → в рассвете сил",
+            "   → прайм-форма. Нужны возраст, боевой или исследовательский опыт,",
+            "   уровень и ядра роста. Точные условия видны на карточке питомца.",
+            "7. Ненависть. Если питомец голоден, грязен и с ним не играют, через",
+            "   3-4 реальных дня он случайно уходит в злую ветку: сильнее обычного,",
+            "   но своевольный — может применить не тот приём или пропустить ход.",
+            "8. События. Двадцать явлений усиливают стихии: урон, опыт, энергию,",
+            "   добычу походов и шанс выпасть из яйца.",
+            "9. Алтарь. Скрещивание разнополых взрослых питомцев даёт яйцо, но есть",
+            "   шанс пустого, у пары не больше двух детей, перерыв 24 часа, а родители",
+            "   и братья/сёстры не скрещиваются. Дети наследуют силу (наследие).",
+            "10. Ритуал стихии в алтаре вызывает нужное событие на 25 минут.",
+            "11. Магазин. Часовые и дневные товары, скупка ресурсов по меняющимся ценам.",
+            "12. Реликвии. Редкие находки, надеваются по одной на питомца.",
             "",
-            "Управление: цифры — выбор, буквы — действия, Enter — отправить.",
-            "Сочетание клавиш на каждом экране написано снизу.",
+            "Управление: цифры — выбор, буквы — действия, Enter — выполнить.",
+            "Мышь: кликайте метки в скобках [1], [f], [h]. Колесо листает экраны.",
+            "Профили (3 сохранения) и проверка обновлений — в стартовом меню.",
             "Игра сохраняется автоматически после каждой команды.",
-            "Походы и высиживание яиц идут по реальному времени, даже когда",
-            "игра закрыта: возвращайтесь за наградой позже.",
-            "Питомец, которого долго не кормят и обижают, уйдёт в тёмную",
-            "ветку эволюции и станет сильнее, но непослушным.",
         ] {
             out.push(if line.is_empty() {
                 String::new()
@@ -1557,8 +1623,6 @@ impl App {
         }
         out
     }
-
-    // ---------------------------------------------------------- команды ---
 
     pub fn handle(&mut self, input: &str) {
         let line = input.trim();
@@ -1820,39 +1884,17 @@ impl App {
         }
     }
 
-    fn handle_zones(&mut self, cmd: &str, tokens: &[String]) {
+    fn handle_zones(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
-            "w" => {
-                if let Some(n) = tokens
-                    .get(1)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .and_then(|v| v.checked_sub(1))
-                {
-                    self.start_battle(n, BattleKind::Boss);
-                } else {
-                    self.err("Использование: w НОМЕР_ЗОНЫ".to_string());
-                }
-            }
-            "r" => {
-                if let Some(n) = tokens
-                    .get(1)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .and_then(|v| v.checked_sub(1))
-                {
-                    self.start_battle(n, BattleKind::RareBoss);
-                } else {
-                    self.err("Использование: r НОМЕР_ЗОНЫ".to_string());
-                }
-            }
             "b" => self.screen = Screen::Main,
             _ => {
                 if let Ok(n) = cmd.parse::<usize>() {
                     match n.checked_sub(1) {
-                        Some(z) => self.start_battle(z, crate::battle::BattleKind::Mobs),
+                        Some(z) => self.start_battle(z, BattleKind::Mobs),
                         None => self.err("Нет такой зоны.".to_string()),
                     }
                 } else {
-                    self.err("Введите номер зоны, b N для босса или b назад.".to_string());
+                    self.err("Введите номер зоны или [b] для возврата.".to_string());
                 }
             }
         }
@@ -2471,10 +2513,9 @@ impl App {
         out.push(section("Алтарь", width));
 
         out.push(section("Скрещивание", width));
-        out.push(
-            "Двое питомцев стадии «в рассвете сил» дают яйцо. Вид унаследует их стихии."
-                .to_string(),
-        );
+        out.push(dim(
+            "Разнополые питомцы «в рассвете сил» дают яйцо. 25% — пустое, дети наследуют силу, у пары не больше двух детей, перерыв 24 часа. Родители и братья/сёстры не скрещиваются.",
+        ));
         let ready = if now >= gs.breeding_ready_at {
             c("готов", GREEN)
         } else {
@@ -2506,15 +2547,24 @@ impl App {
                 c("[ юн ]", DARKGRAY)
             };
             out.push(format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 c(format!("[{}]", i + 1), DARKGRAY),
                 mark,
+                c(
+                    pet.sex.symbol(),
+                    if pet.sex == crate::pet::Sex::Female {
+                        PINK
+                    } else {
+                        BLUE
+                    }
+                ),
                 pad_right(&c(pet.display_name(), pet.element().color()), 20),
                 dim(format!(
-                    "ур.{} · {} · {}",
+                    "ур.{} · {} · {} · наследие {:+.0}%",
                     pet.level,
                     stage_name(pet.stage),
-                    pet.element().name()
+                    pet.element().name(),
+                    pet.lineage * 100.0
                 ))
             ));
         }

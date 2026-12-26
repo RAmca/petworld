@@ -16,5 +16,7 @@ pub mod rng;
 pub mod save;
 pub mod shop;
 pub mod sim;
+pub mod start;
 pub mod time;
 pub mod ui;
+pub mod update;

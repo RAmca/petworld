@@ -6,8 +6,106 @@ use crate::data::species::{self, Species};
 use crate::element::Element;
 
 pub const MAX_STAGE: u8 = 5;
-pub const MAX_LEVEL: u32 = 60;
+pub const MAX_LEVEL: u32 = 100;
 pub const ABILITY_MAX_LEVEL: u8 = 5;
+
+/// Пол питомца: нужен для алтаря скрещивания.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sex {
+    Male,
+    Female,
+}
+
+impl Sex {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sex::Male => "самец",
+            Sex::Female => "самка",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Sex::Male => "♂",
+            Sex::Female => "♀",
+        }
+    }
+
+    pub fn opposite(self) -> Sex {
+        match self {
+            Sex::Male => Sex::Female,
+            Sex::Female => Sex::Male,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Sex::Male => "m",
+            Sex::Female => "f",
+        }
+    }
+
+    pub fn parse(s: &str) -> Sex {
+        if s == "f" {
+            Sex::Female
+        } else {
+            Sex::Male
+        }
+    }
+}
+
+/// Требования для перехода на следующую стадию.
+#[derive(Clone, Copy, Debug)]
+pub struct EvolutionReq {
+    pub age_secs: u64,
+    pub wins_or_expedition: u32,
+    pub expedition_secs: u64,
+    pub cores: u32,
+    pub level: u32,
+    pub crystals: u32,
+    pub essence: u32,
+}
+
+pub fn evolution_requirements(stage: u8) -> EvolutionReq {
+    match stage {
+        2 => EvolutionReq {
+            age_secs: 5 * crate::time::HOUR,
+            wins_or_expedition: 2,
+            expedition_secs: crate::time::HOUR,
+            cores: 2,
+            level: 4,
+            crystals: 0,
+            essence: 0,
+        },
+        3 => EvolutionReq {
+            age_secs: 14 * crate::time::HOUR,
+            wins_or_expedition: 6,
+            expedition_secs: 4 * crate::time::HOUR,
+            cores: 5,
+            level: 10,
+            crystals: 1,
+            essence: 0,
+        },
+        4 => EvolutionReq {
+            age_secs: 30 * crate::time::HOUR,
+            wins_or_expedition: 12,
+            expedition_secs: 10 * crate::time::HOUR,
+            cores: 10,
+            level: 18,
+            crystals: 2,
+            essence: 0,
+        },
+        _ => EvolutionReq {
+            age_secs: u64::MAX,
+            wins_or_expedition: u32::MAX,
+            expedition_secs: u64::MAX,
+            cores: u32::MAX,
+            level: MAX_LEVEL,
+            crystals: 0,
+            essence: 0,
+        },
+    }
+}
 
 /// Стадии: 1 — яйцо (живёт отдельно), 2 — младенец, 3 — подросток,
 /// 4 — в рассвете сил, 5 — прайм-форма.
@@ -37,7 +135,7 @@ pub fn exp_needed(level: u32) -> u32 {
     if level >= MAX_LEVEL {
         return u32::MAX;
     }
-    20 + level * level * 2 + level * 8
+    18 + level * level + level * 6
 }
 
 /// Требуемый уровень для перехода на следующую стадию.
@@ -127,6 +225,7 @@ pub struct CareReport {
     pub collapsed: bool,
     pub hate_gained: f32,
     pub bond_gained: f32,
+    pub became_hate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +283,16 @@ impl AbilityInstance {
 pub struct Pet {
     pub id: u64,
     pub species: usize,
+    pub sex: Sex,
+    /// Наследие от алтаря: бонус к характеристикам (0.0..=0.3).
+    pub lineage: f32,
+    pub parents: Option<(u64, u64)>,
+    pub parent_names: Option<(String, String)>,
+    /// Сколько секунд питомец суммарно провёл в походах.
+    pub expedition_secs: u64,
+    /// Накопленное запущение: через 3-4 дня плохого ухода питомец уходит в зло.
+    pub neglect_secs: f64,
+    pub hate_trigger_secs: u64,
     /// Имя, которое дал игрок. Пустое — используется видовое.
     pub nickname: String,
     pub stage: u8,
@@ -214,9 +323,17 @@ pub struct Pet {
 impl Pet {
     pub fn new(id: u64, species_idx: usize, ivs: [u8; 4], now: u64) -> Pet {
         let sp = &species::SPECIES[species_idx];
+        let sex = if id % 2 == 0 { Sex::Female } else { Sex::Male };
         let mut pet = Pet {
             id,
             species: species_idx,
+            sex,
+            lineage: 0.0,
+            parents: None,
+            parent_names: None,
+            expedition_secs: 0,
+            neglect_secs: 0.0,
+            hate_trigger_secs: 72 * crate::time::HOUR + (id * 7919) % (24 * crate::time::HOUR),
             nickname: String::new(),
             stage: 2,
             hate: false,
@@ -286,6 +403,19 @@ impl Pet {
             Some(a) => (bonus(a.hp), bonus(a.atk), bonus(a.def), bonus(a.spd)),
             None => (1.0, 1.0, 1.0, 1.0),
         };
+        // злые питомцы сильнее, наследие — тоже
+        let (h_hp, h_atk, h_def, h_spd) = if self.hate {
+            (1.12, 1.20, 1.08, 1.05)
+        } else {
+            (1.0, 1.0, 1.0, 1.0)
+        };
+        let lin = 1.0 + self.lineage.clamp(0.0, 0.3);
+        let (b_hp, b_atk, b_def, b_spd) = (
+            b_hp * h_hp * lin,
+            b_atk * h_atk * lin,
+            b_def * h_def * lin,
+            b_spd * h_spd * lin,
+        );
         Stats {
             hp: (s.base_hp() as f32 * sm * lm * iv(0) * b_hp) as i32 + 12,
             atk: ((s.base_atk() as f32 * sm * lm * iv(1) * b_atk) as i32).max(1),
@@ -327,11 +457,29 @@ impl Pet {
         (self.care.satiety + self.care.hydration + self.care.hygiene) / 3.0
     }
 
+    pub fn age_secs(&self, now: u64) -> u64 {
+        now.saturating_sub(self.born_at)
+    }
+
+    /// Требования следующей стадии и то, что уже выполнено.
+    pub fn evolution_progress(&self, now: u64) -> Option<(EvolutionReq, bool)> {
+        let req = evolution_requirements(self.stage);
+        let age = self.age_secs(now);
+        let combat_ok = self.battles_won >= req.wins_or_expedition
+            || self.expedition_secs >= req.expedition_secs;
+        let ok =
+            self.stage < MAX_STAGE && age >= req.age_secs && combat_ok && self.level >= req.level;
+        Some((req, ok))
+    }
+
     pub fn is_ready_to_evolve(&self) -> bool {
-        match evolution_level(self.stage) {
-            Some(lvl) => self.level >= lvl,
-            None => false,
-        }
+        self.is_ready_to_evolve_at(crate::time::now_secs())
+    }
+
+    pub fn is_ready_to_evolve_at(&self, now: u64) -> bool {
+        self.evolution_progress(now)
+            .map(|(_, ok)| ok)
+            .unwrap_or(false)
     }
 
     /// Дополнительная плата за эволюцию: (кристаллы, эссенция).
@@ -488,6 +636,7 @@ impl Pet {
         if starving || dirty || exhausted {
             self.care.health -= 4.0 * hours;
             self.hate_meter += 0.8 * hours;
+            self.neglect_secs += hours as f64 * 3600.0;
             report.critical = true;
         } else if self.sick {
             self.care.health -= 1.5 * hours;
@@ -505,6 +654,18 @@ impl Pet {
 
         if starving {
             self.hate_meter += 0.5 * hours;
+        }
+        if self.care.joy < 25.0 && self.care.satiety < 50.0 {
+            self.neglect_secs += hours as f64 * 1800.0;
+        }
+        if !report.critical && self.care.average() > 65.0 {
+            self.neglect_secs = (self.neglect_secs - hours as f64 * 1200.0).max(0.0);
+        }
+        // через 3–4 дня плохого ухода питомец уходит в злую ветку
+        if !self.hate && self.neglect_secs >= self.hate_trigger_secs as f64 {
+            self.hate = true;
+            self.variant = None;
+            report.became_hate = true;
         }
 
         // болезнь
@@ -559,7 +720,11 @@ impl Pet {
     /// Пересчитать стадию и ветку. Возвращает описание того, что изменилось.
     /// `branch` — выбранная стихия прайм-формы (только для легендарных).
     pub fn evolve_with(&mut self, branch: Option<Element>) -> Option<String> {
-        if !self.is_ready_to_evolve() {
+        self.evolve_with_at(branch, crate::time::now_secs())
+    }
+
+    pub fn evolve_with_at(&mut self, branch: Option<Element>, now: u64) -> Option<String> {
+        if !self.is_ready_to_evolve_at(now) {
             return None;
         }
         if self.needs_branch_choice() {
@@ -576,13 +741,7 @@ impl Pet {
         let old_name = self.species_name().to_string();
         let old_element = self.element();
         let old_stage = self.stage;
-        // тёмная ветка возможна со стадии 3
-        let goes_dark =
-            !self.hate && self.stage >= 2 && self.hate_meter >= 55.0 && self.bond <= 45.0;
-        if goes_dark {
-            self.hate = true;
-            self.variant = None;
-        }
+        let goes_dark = false;
         if self.stage < MAX_STAGE {
             self.stage += 1;
         }
@@ -696,6 +855,7 @@ mod tests {
     #[test]
     fn evolution_needs_level() {
         let mut p = pet_for(Element::Metal);
+        p.battles_won = 2;
         assert!(!p.is_ready_to_evolve());
         p.level = evolution_level(2).unwrap();
         assert!(p.is_ready_to_evolve());
@@ -711,8 +871,15 @@ mod tests {
         p.level = 10;
         p.hate_meter = 80.0;
         p.bond = 5.0;
-        p.evolve();
-        assert!(p.hate, "должен был уйти в тёмную ветку");
+        p.stage = 3;
+        p.neglect_secs = p.hate_trigger_secs as f64 + 1.0;
+        p.care.satiety = 2.0;
+        p.care.hydration = 2.0;
+        p.care.hygiene = 2.0;
+        let report = p.tick_care(0.01, 0.0);
+        assert!(report.became_hate, "запущение должно уводить в зло");
+        p.prune_abilities();
+        p.refresh_abilities();
         assert!(p.knows("light_hate"));
         assert!(!p.abilities.iter().any(|a| a.id == "light_ray"));
         assert!(p.chaos_chance() > 0.0);

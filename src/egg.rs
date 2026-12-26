@@ -6,7 +6,7 @@
 
 use crate::data::species::{self, Rarity};
 use crate::element::Element;
-use crate::pet::Pet;
+use crate::pet::{Pet, Sex};
 use crate::rng::Rng;
 
 #[derive(Clone, Debug)]
@@ -19,6 +19,12 @@ pub struct Egg {
     pub shiny: bool,
     pub laid_at: u64,
     pub ready_at: u64,
+    pub sex: Sex,
+    pub lineage: f32,
+    pub parents: Option<(u64, u64)>,
+    pub parent_names: Option<(String, String)>,
+    /// Пустое яйцо из алтаря: при вылуплении не даёт питомца.
+    pub barren: bool,
 }
 
 impl Egg {
@@ -52,6 +58,15 @@ impl Egg {
             shiny,
             laid_at: now,
             ready_at: now + grade.hatch_minutes() * 60,
+            sex: if rng.chance(50.0) {
+                Sex::Female
+            } else {
+                Sex::Male
+            },
+            lineage: 0.0,
+            parents: None,
+            parent_names: None,
+            barren: false,
         }
     }
 
@@ -83,6 +98,10 @@ impl Egg {
     pub fn hatch(&self, pet_id: u64) -> Pet {
         let mut pet = Pet::new(pet_id, self.species, self.ivs, self.laid_at);
         pet.shiny = self.shiny;
+        pet.sex = self.sex;
+        pet.lineage = self.lineage;
+        pet.parents = self.parents;
+        pet.parent_names = self.parent_names.clone();
         pet
     }
 

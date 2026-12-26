@@ -4,6 +4,7 @@
 //! так питомец «живёт» без десятков картинок. Все строки выровнены по общей
 //! оси, поэтому силуэт не «пляшет» при смене настроения.
 
+use crate::data::species::Archetype;
 use crate::element::Element;
 use crate::pet::{Mood, Pet};
 use crate::ui::fmt::{c, GOLD, MAGENTA, RESET};
@@ -61,6 +62,66 @@ fn template(stage: u8) -> &'static [&'static str] {
     }
 }
 
+/// Прайм-форма получает силуэт по архетипу: танки широкие, маги высокие,
+/// штурмовики колючие, скоростные — крылатые.
+fn prime_template(archetype: Archetype) -> &'static [&'static str] {
+    match archetype {
+        Archetype::Tank => &[
+            "   /\\_______/\\",
+            "  /  _______  \\",
+            " |  | @   @ |  |",
+            " |  |   %   |  |",
+            "  \\  '-----'  /",
+            "   '--.___.--'",
+            "   /_/     \\_\\",
+        ],
+        Archetype::Striker => &[
+            "    /\\   /\\",
+            "   /  \\_/  \\",
+            "  /  @   @  \\",
+            " <   \\ % /   >",
+            "  \\  /---\\  /",
+            "   \\/     \\/",
+            "   /|     |\\",
+        ],
+        Archetype::Mage => &[
+            "      /\\",
+            "     /  \\",
+            "    / @  @ \\",
+            "   |    %   |",
+            "   |  _____ |",
+            "  /| /     \\|\\",
+            " / |/       \\| \\",
+        ],
+        Archetype::Speed => &[
+            "  \\ /\\     /\\ /",
+            "   V  \\___/  V",
+            "     | @ @ |",
+            "      \\ % /",
+            "     /'---'\\",
+            "    /       \\",
+            "   '-._____.-'",
+        ],
+        Archetype::Balanced => &[
+            "    /\\_____/\\",
+            "   /  _____  \\",
+            "  |  | @ @ |  |",
+            "  |  |  %  |  |",
+            "   \\  '---'  /",
+            "    '--___--'",
+            "    /|     |\\",
+        ],
+    }
+}
+
+fn template_for(archetype: Archetype, stage: u8) -> &'static [&'static str] {
+    if stage >= 5 {
+        prime_template(archetype)
+    } else {
+        template(stage)
+    }
+}
+
 pub fn color_for(pet: &Pet) -> &'static str {
     if pet.hate {
         MAGENTA
@@ -75,7 +136,7 @@ pub fn color_for(pet: &Pet) -> &'static str {
 pub fn sprite(pet: &Pet) -> Vec<String> {
     let (eye, mouth) = face(pet.mood());
     let color = color_for(pet);
-    template(pet.stage)
+    template_for(pet.species().archetype, pet.stage)
         .iter()
         .map(|line| {
             let replaced = line.replace('@', eye).replace('%', mouth);
@@ -107,7 +168,7 @@ pub fn sprite_for(element: Element, stage: u8, mood: Mood, hate: bool, shiny: bo
 /// Неокрашенный арт (для зума и анимаций).
 pub fn plain_sprite(pet: &Pet) -> Vec<String> {
     let (eye, mouth) = face(pet.mood());
-    template(pet.stage)
+    template_for(pet.species().archetype, pet.stage)
         .iter()
         .map(|line| line.replace('@', eye).replace('%', mouth))
         .collect()
@@ -136,7 +197,7 @@ pub fn animated_sprite(pet: &Pet, frame: u64) -> Vec<String> {
     let color = color_for(pet);
     let (eye, mouth) = face(pet.mood());
     let eye_char = if blinking { "-" } else { eye };
-    template(pet.stage)
+    template_for(pet.species().archetype, pet.stage)
         .iter()
         .map(|line| {
             let replaced = line.replace('@', eye_char).replace('%', mouth);

@@ -13,19 +13,21 @@ pub enum Resource {
     Ore,
     Crystal,
     Essence,
+    Core,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 6] = [
+    pub const ALL: [Resource; 7] = [
         Resource::Food,
         Resource::Water,
         Resource::Herb,
         Resource::Ore,
         Resource::Crystal,
         Resource::Essence,
+        Resource::Core,
     ];
 
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
 
     pub fn idx(self) -> usize {
         self as usize
@@ -39,6 +41,7 @@ impl Resource {
             Resource::Ore => "ore",
             Resource::Crystal => "crystal",
             Resource::Essence => "essence",
+            Resource::Core => "core",
         }
     }
 
@@ -54,6 +57,7 @@ impl Resource {
             Resource::Ore => "Руда",
             Resource::Crystal => "Кристаллы",
             Resource::Essence => "Эссенция",
+            Resource::Core => "Ядра роста",
         }
     }
 
@@ -65,6 +69,7 @@ impl Resource {
             Resource::Ore => "куск.",
             Resource::Crystal => "шт.",
             Resource::Essence => "кап.",
+            Resource::Core => "ядр.",
         }
     }
 
@@ -76,6 +81,7 @@ impl Resource {
             Resource::Ore => "◆",
             Resource::Crystal => "✧",
             Resource::Essence => "✶",
+            Resource::Core => "◈",
         }
     }
 
@@ -88,6 +94,7 @@ impl Resource {
             Resource::Ore => 10,
             Resource::Crystal => 30,
             Resource::Essence => 18,
+            Resource::Core => 22,
         }
     }
 
@@ -99,6 +106,7 @@ impl Resource {
             Resource::Ore => "\x1b[38;5;145m",
             Resource::Crystal => "\x1b[38;5;177m",
             Resource::Essence => "\x1b[38;5;229m",
+            Resource::Core => "\x1b[38;5;141m",
         }
     }
 }

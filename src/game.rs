@@ -19,7 +19,7 @@ use crate::events::{
 };
 use crate::expedition::Expedition;
 use crate::inventory::Inventory;
-use crate::pet::{evolution_level, exp_needed, Pet, MAX_LEVEL, MAX_STAGE};
+use crate::pet::{exp_needed, Pet, MAX_STAGE};
 use crate::rng::Rng;
 use crate::shop::{OfferKind, Shop};
 use crate::time::now_secs;
@@ -32,7 +32,7 @@ pub const LOG_LINES: usize = 60;
 /// Сколько часов оффлайна отыгрывается по уходу (походы и яйца идут без ограничений).
 pub const OFFLINE_CAP_HOURS: f32 = 12.0;
 /// Перерыв между скрещиваниями в алтаре.
-pub const BREED_COOLDOWN: u64 = 3 * crate::time::HOUR;
+pub const BREED_COOLDOWN: u64 = 24 * crate::time::HOUR;
 /// Перерыв между ритуалами стихии.
 pub const RITUAL_COOLDOWN: u64 = 90 * crate::time::MINUTE;
 
@@ -52,6 +52,14 @@ pub struct Stats {
     pub coins_earned: u64,
     pub bosses_beaten: Vec<usize>,
     pub rare_bosses_beaten: Vec<usize>,
+}
+
+/// Сколько детей уже дала конкретная пара (не больше двух за всё время).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairRecord {
+    pub a: u64,
+    pub b: u64,
+    pub children: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +92,7 @@ pub struct GameState {
     pub last_event_kind: Option<usize>,
     pub breeding_ready_at: u64,
     pub ritual_ready_at: u64,
+    pub bred_pairs: Vec<PairRecord>,
     /// Итог последнего оффлайн-периода, показывается на главном экране.
     pub offline_report: Vec<String>,
 }
@@ -119,6 +128,7 @@ impl GameState {
             last_event_kind: None,
             breeding_ready_at: 0,
             ritual_ready_at: 0,
+            bred_pairs: Vec::new(),
             offline_report: Vec::new(),
         };
         // стартовое яйцо вылупляется почти сразу — чтобы не ждать 15 минут
@@ -216,6 +226,7 @@ impl GameState {
             return events;
         }
         let mut elapsed = now - self.last_tick;
+        let real_elapsed = elapsed;
         self.last_tick = now;
         // ограничиваем «голодный» оффлайн, но не забываем про него совсем
         let care_secs = elapsed.min((OFFLINE_CAP_HOURS * 3600.0) as u64);
@@ -227,14 +238,17 @@ impl GameState {
             elapsed = care_secs;
         }
         let hours = elapsed as f32 / 3600.0;
+        // сколько реального времени прошло с прошлого визита (для запущения)
+        let real_hours = (real_elapsed as f32 / 3600.0).max(hours);
         let toy_bonus = self.player.inventory.toy_bonus();
 
         if hours > 0.01 {
             let mut sick = Vec::new();
             let mut recovered = Vec::new();
             let mut collapsed = Vec::new();
+            let mut went_dark: Vec<u64> = Vec::new();
             for pet in self.pets.iter_mut() {
-                let report = pet.tick_care(hours, toy_bonus);
+                let mut report = pet.tick_care(hours, toy_bonus);
                 if report.sick_started {
                     sick.push(pet.display_name().to_string());
                 }
@@ -244,6 +258,35 @@ impl GameState {
                 if report.collapsed {
                     collapsed.push(pet.display_name().to_string());
                 }
+                // долгое отсутствие без ухода тоже считается запущением
+                if !pet.hate
+                    && real_hours > hours + 0.5
+                    && (pet.care.satiety < 35.0 || pet.care.hydration < 35.0 || pet.care.joy < 35.0)
+                {
+                    pet.neglect_secs += (real_hours - hours) as f64 * 3600.0 * 0.7;
+                    if pet.neglect_secs >= pet.hate_trigger_secs as f64 {
+                        pet.hate = true;
+                        pet.variant = None;
+                        pet.prune_abilities();
+                        pet.refresh_abilities();
+                        report.became_hate = true;
+                    }
+                }
+                if report.became_hate {
+                    pet.prune_abilities();
+                    pet.refresh_abilities();
+                    went_dark.push(pet.id);
+                }
+            }
+            for id in went_dark {
+                let name = self
+                    .pet(id)
+                    .map(|p| p.display_name().to_string())
+                    .unwrap_or_default();
+                events.push(format!(
+                    "{} сломался: обида взяла верх, и он ушёл в злую ветку!",
+                    name
+                ));
             }
             for name in sick {
                 events.push(format!("{} заболевает.", name));
@@ -574,56 +617,101 @@ impl GameState {
         pet_id: u64,
         branch: Option<Element>,
     ) -> Result<String, String> {
-        let (need_cry, need_ess, needs_choice) = {
+        self.evolve_pet_at(pet_id, branch, now_secs())
+    }
+
+    /// То же, но с явным временем: нужно для автотестов и оффлайн-сценариев.
+    pub fn evolve_pet_at(
+        &mut self,
+        pet_id: u64,
+        branch: Option<Element>,
+        now: u64,
+    ) -> Result<String, String> {
+        let (req, needs_choice, pet_name, stage) = {
             let pet = self.pet(pet_id).ok_or("Питомец не найден")?;
             if pet.stage >= crate::pet::MAX_STAGE {
                 return Err("Это уже предельная форма.".into());
             }
-            if !pet.is_ready_to_evolve() {
-                let lvl = evolution_level(pet.stage).unwrap_or(MAX_LEVEL);
+            let (req, ok) = pet.evolution_progress(now).ok_or("Эволюция недоступна")?;
+            let age = pet.age_secs(now);
+            if age < req.age_secs {
                 return Err(format!(
-                    "Для следующей стадии нужен {} уровень (сейчас {}).",
-                    lvl, pet.level
+                    "Нужно прожить ещё {} (возраст {} из {}).",
+                    crate::time::fmt_len(req.age_secs - age),
+                    crate::time::fmt_len(age),
+                    crate::time::fmt_len(req.age_secs)
                 ));
             }
+            if pet.battles_won < req.wins_or_expedition && pet.expedition_secs < req.expedition_secs
+            {
+                return Err(format!(
+                    "Нужен боевой или исследовательский опыт: побед {}/{} или походов {} из {}.",
+                    pet.battles_won,
+                    req.wins_or_expedition,
+                    crate::time::fmt_len(pet.expedition_secs),
+                    crate::time::fmt_len(req.expedition_secs)
+                ));
+            }
+            if pet.level < req.level {
+                return Err(format!(
+                    "Нужен {} уровень (сейчас {}).",
+                    req.level, pet.level
+                ));
+            }
+            if !ok {
+                return Err("Питомец ещё не готов к эволюции.".into());
+            }
             (
-                pet.evolution_cost().0,
-                pet.evolution_cost().1,
+                req,
                 pet.needs_branch_choice(),
+                pet.display_name().to_string(),
+                pet.stage,
             )
         };
         if needs_choice && branch.is_none() {
             return Err("Выберите стихию прайм-формы на светлой ветке.".into());
         }
-        if self.player.inventory.count(Resource::Crystal) < need_cry
-            || self.player.inventory.count(Resource::Essence) < need_ess
+        if self.player.inventory.count(Resource::Core) < req.cores {
+            return Err(format!(
+                "Нужно {} ядер роста (есть {}).",
+                req.cores,
+                self.player.inventory.count(Resource::Core)
+            ));
+        }
+        if self.player.inventory.count(Resource::Crystal) < req.crystals
+            || self.player.inventory.count(Resource::Essence) < req.essence
         {
             return Err(format!(
                 "Нужно {} кристаллов и {} эссенции.",
-                need_cry, need_ess
+                req.crystals, req.essence
             ));
         }
-        self.player.inventory.take(Resource::Crystal, need_cry);
-        self.player.inventory.take(Resource::Essence, need_ess);
-        let (msg, name, stage_now, next_level) = {
+        let (msg, name, stage_now) = {
             let pet = self.pet_mut(pet_id).unwrap();
             let msg = pet
-                .evolve_with(branch)
-                .ok_or("Эволюция невозможна: неверная ветка")?;
+                .evolve_with_at(branch, now)
+                .ok_or("Эволюция невозможна: неверная ветка или время")?;
             let name = pet.display_name().to_string();
             let stage_now = pet.stage;
-            (msg, name, stage_now, evolution_level(stage_now))
+            (msg, name, stage_now)
         };
+        // ресурсы списываем только после удачной эволюции
+        self.player.inventory.take(Resource::Core, req.cores);
+        self.player.inventory.take(Resource::Crystal, req.crystals);
+        self.player.inventory.take(Resource::Essence, req.essence);
         self.stats.evolutions += 1;
         self.log(msg.clone());
-        if let Some(next_lvl) = next_level {
+        if stage_now < crate::pet::MAX_STAGE {
+            let next = crate::pet::evolution_requirements(stage_now);
             self.log(format!(
-                "{} теперь «{}». Следующая эволюция — на {} уровне.",
+                "{} теперь «{}». Следующая стадия: {} + опыт + {} ядер.",
                 name,
                 crate::pet::stage_name(stage_now),
-                next_lvl
+                crate::time::fmt_len(next.age_secs),
+                next.cores
             ));
         }
+        let _ = (pet_name, stage);
         Ok(msg)
     }
 
@@ -631,13 +719,24 @@ impl GameState {
 
     /// Скрестить двух питомцев: получится яйцо, вид будет тяготеть к стихиям
     /// родителей. Это ещё один — редкий и осознанный — путь к новым видам.
+    fn pair_children(&self, a: u64, b: u64) -> u8 {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        self.bred_pairs
+            .iter()
+            .find(|p| p.a == lo && p.b == hi)
+            .map(|p| p.children)
+            .unwrap_or(0)
+    }
+
+    /// Скрестить двух питомцев: получится яйцо, вид будет тяготеть к стихиям
+    /// родителей. Есть шанс пустого яйца, а дети наследуют часть силы.
     pub fn breed(&mut self, a: u64, b: u64, now: u64) -> Result<String, String> {
         if a == b {
             return Err("Нужны два разных питомца.".into());
         }
         if now < self.breeding_ready_at {
             return Err(format!(
-                "Алтарь ещё остывает: {}.",
+                "Алтарь остывает: {}.",
                 crate::time::fmt_len(self.breeding_ready_at - now)
             ));
         }
@@ -646,6 +745,9 @@ impl GameState {
             let pb = self.pet(b).ok_or("Второй питомец не найден")?;
             (pa.clone(), pb.clone())
         };
+        if first.sex == second.sex {
+            return Err("Для потомства нужны разнополые питомцы.".into());
+        }
         for p in [&first, &second] {
             if p.stage < 4 {
                 return Err(format!(
@@ -660,11 +762,28 @@ impl GameState {
                 ));
             }
             if p.care.average() < 50.0 {
-                return Err(format!(
-                    "{} слишком уставший(ая) для ритуала.",
-                    p.display_name()
-                ));
+                return Err(format!("{} слишком устал для ритуала.", p.display_name()));
             }
+        }
+        // родители и братья/сёстры не могут спариваться
+        if first
+            .parents
+            .map(|(x, y)| x == b || y == b)
+            .unwrap_or(false)
+            || second
+                .parents
+                .map(|(x, y)| x == a || y == a)
+                .unwrap_or(false)
+        {
+            return Err("Это же родитель и ребёнок — так нельзя.".into());
+        }
+        if let (Some(pa), Some(pb)) = (first.parents, second.parents) {
+            if pa.0 == pb.0 || pa.0 == pb.1 || pa.1 == pb.0 || pa.1 == pb.1 {
+                return Err("Это брат и сестра — алтарь такого не принимает.".into());
+            }
+        }
+        if self.pair_children(a, b) >= 2 {
+            return Err("Эта пара уже дала двух детей — больше нельзя.".into());
         }
         let away = self.pets_on_expedition();
         if away.contains(&a) || away.contains(&b) {
@@ -689,7 +808,6 @@ impl GameState {
         self.player.inventory.take(Resource::Crystal, cry);
         self.player.inventory.take(Resource::Essence, ess);
 
-        // градация яйца — по лучшему из родителей, с шансом на повышение
         let mut grade = first.species().rarity.max(second.species().rarity);
         if self.rng.chance(25.0) {
             grade = match grade {
@@ -701,9 +819,28 @@ impl GameState {
         }
         let favored = [first.element(), second.element()];
         let id = self.new_id();
-        let egg = Egg::new(id, grade, &mut self.rng, now, &favored, 5.0);
+        let mut egg = Egg::new(id, grade, &mut self.rng, now, &favored, 5.0);
+        egg.barren = self.rng.chance(25.0);
+        egg.parents = Some((first.id, second.id));
+        egg.parent_names = Some((
+            first.display_name().to_string(),
+            second.display_name().to_string(),
+        ));
+        egg.lineage = ((first.lineage + second.lineage) / 2.0 + 0.04).min(0.3);
         let title = egg.title().to_string();
         self.eggs.push(egg);
+
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        if let Some(pair) = self.bred_pairs.iter_mut().find(|p| p.a == lo && p.b == hi) {
+            pair.children = pair.children.saturating_add(1);
+        } else {
+            self.bred_pairs.push(PairRecord {
+                a: lo,
+                b: hi,
+                children: 1,
+            });
+        }
+
         self.breeding_ready_at = now + BREED_COOLDOWN;
         for id in [a, b] {
             if let Some(pet) = self.pet_mut(id) {
@@ -882,6 +1019,15 @@ impl GameState {
             ));
         }
         let egg = self.eggs.remove(pos);
+        if egg.barren {
+            let msg = "Яйцо оказалось пустым… Внутри не было никого. Алтарь неудачен.".to_string();
+            self.log(msg.clone());
+            return Ok(msg);
+        }
+        if self.pets.len() >= MAX_PETS {
+            self.eggs.insert(pos, egg);
+            return Err(format!("Вольер переполнен ({} питомцев).", MAX_PETS));
+        }
         let pet_id = self.new_id();
         let mut pet = egg.hatch(pet_id);
         pet.eggs_hatched += 1;
@@ -1140,11 +1286,16 @@ impl GameState {
         let pets_owned: Vec<Pet> = squad_pets.iter().map(|p| (*p).clone()).collect();
         let zone = ZONES.get(zone_idx).ok_or("Нет такой зоны")?;
         let avg = pets_owned.iter().map(|p| p.level).sum::<u32>() as f32 / pets_owned.len() as f32;
-        // редкий босс иногда выходит сам, если отряд уже достаточно силён
+        // босса нельзя выбрать: он сам выходит из тени во время обычного боя
+        let boss_need = (zone.req_level + zone.boss.level_offset).saturating_sub(1);
         let rare_need = (zone.req_level + zone.boss_rare.level_offset).saturating_sub(2);
         let mut kind = kind;
-        if kind == BattleKind::Boss && avg >= rare_need as f32 && self.rng.chance(22.0) {
-            kind = BattleKind::RareBoss;
+        if kind == BattleKind::Mobs && avg >= boss_need as f32 && self.rng.chance(12.0) {
+            kind = if avg >= rare_need as f32 && self.rng.chance(20.0) {
+                BattleKind::RareBoss
+            } else {
+                BattleKind::Boss
+            };
         }
         let (need, what) = match kind {
             BattleKind::Mobs => (zone.req_level, "зоны"),
@@ -1493,6 +1644,7 @@ impl GameState {
         for id in &member_ids {
             if let Some(pet) = self.pet_mut(*id) {
                 pet.expeditions_done += 1;
+                pet.expedition_secs += exp.total_duration();
             }
             let mut lines = Vec::new();
             if let Some(pet) = self.pet_mut(*id) {
@@ -1791,12 +1943,15 @@ mod tests {
         let mut gs = game_with_pets();
         gs.pets[0].level = 18;
         gs.pets[0].stage = 4;
+        gs.pets[0].battles_won = 20;
+        gs.pets[0].born_at = gs.last_tick.saturating_sub(100 * 3600);
+        gs.player.inventory.add(Resource::Core, 50);
         gs.player.inventory.take(
             Resource::Crystal,
             gs.player.inventory.count(Resource::Crystal),
         );
         let err = gs.evolve_pet(100).unwrap_err();
-        assert!(err.contains("кристалл"));
+        assert!(err.contains("кристалл"), "сообщение: {}", err);
     }
 
     #[test]

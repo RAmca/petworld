@@ -846,6 +846,24 @@ impl Battle {
             coins += ((8.0 + lvl * 4.0) * enemy.reward).round() as u64;
         }
 
+        // ядра роста: основной лут для эволюции
+        for enemy in &self.enemies {
+            let level = enemy.level as f32;
+            let chance = if self.is_boss {
+                100.0
+            } else {
+                28.0 + level * 0.15
+            };
+            if rng.chance(chance.min(95.0)) {
+                let n = if self.is_boss {
+                    rng.range(2, 4 + (level as i64 / 25)) as u32
+                } else {
+                    1
+                };
+                loot.push((crate::data::Resource::Core, n.max(1)));
+            }
+        }
+
         let table = if self.is_boss { z.boss_drops } else { z.drops };
         for d in table {
             if rng.chance(d.chance * 100.0) {

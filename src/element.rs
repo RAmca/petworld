@@ -20,12 +20,17 @@ pub enum Element {
     Sound,
     Blood,
     Ice,
+    Void,
+    Chaos,
+    Star,
+    Time,
+    Dream,
 }
 
 impl Element {
     /// Порядок важен: первые двенадцать — «старые» стихии, чтобы не ломать
     /// сохранения и индексы предыдущих версий.
-    pub const ALL: [Element; 15] = [
+    pub const ALL: [Element; 20] = [
         Element::Fire,
         Element::Water,
         Element::Air,
@@ -41,6 +46,11 @@ impl Element {
         Element::Sound,
         Element::Blood,
         Element::Ice,
+        Element::Void,
+        Element::Chaos,
+        Element::Star,
+        Element::Time,
+        Element::Dream,
     ];
 
     pub fn idx(self) -> usize {
@@ -73,6 +83,11 @@ impl Element {
             Element::Sound => "sound",
             Element::Blood => "blood",
             Element::Ice => "ice",
+            Element::Void => "void",
+            Element::Chaos => "chaos",
+            Element::Star => "star",
+            Element::Time => "time",
+            Element::Dream => "dream",
         }
     }
 
@@ -93,6 +108,11 @@ impl Element {
             Element::Sound => "Звук",
             Element::Blood => "Кровь",
             Element::Ice => "Лёд",
+            Element::Void => "Пустота",
+            Element::Chaos => "Хаос",
+            Element::Star => "Звёзды",
+            Element::Time => "Время",
+            Element::Dream => "Сон",
         }
     }
 
@@ -114,6 +134,11 @@ impl Element {
             Element::Sound => "ЗВК",
             Element::Blood => "КРВ",
             Element::Ice => "ЛДД",
+            Element::Void => "ПСТ",
+            Element::Chaos => "ХАО",
+            Element::Star => "ЗВЗ",
+            Element::Time => "ВРМ",
+            Element::Dream => "СОН",
         }
     }
 
@@ -135,6 +160,11 @@ impl Element {
             Element::Sound => "\x1b[38;5;183m",
             Element::Blood => "\x1b[38;5;160m",
             Element::Ice => "\x1b[38;5;117m",
+            Element::Void => "\x1b[38;5;55m",
+            Element::Chaos => "\x1b[38;5;196m",
+            Element::Star => "\x1b[38;5;227m",
+            Element::Time => "\x1b[38;5;180m",
+            Element::Dream => "\x1b[38;5;219m",
         }
     }
 
@@ -147,7 +177,7 @@ impl Element {
             Air => &[Earth, Toxic],
             Earth => &[Electric, Metal, Sound],
             Electric => &[Water, Air],
-            Light => &[Dark, Toxic, Blood],
+            Light => &[Dark, Toxic, Blood, Void],
             Dark => &[Psychic, Love],
             Love => &[Toxic, Metal],
             Psychic => &[Love, Earth],
@@ -157,6 +187,11 @@ impl Element {
             Sound => &[Psychic, Metal, Ice],
             Blood => &[Love, Nature],
             Ice => &[Water, Nature, Air],
+            Void => &[Psychic, Dream],
+            Chaos => &[Metal, Sound],
+            Star => &[Dark, Void, Chaos],
+            Time => &[Blood, Nature, Star],
+            Dream => &[Psychic, Time],
         }
     }
 
@@ -198,6 +233,11 @@ impl Element {
             Element::Sound => "♪",
             Element::Blood => "♦",
             Element::Ice => "❄",
+            Element::Void => "∅",
+            Element::Chaos => "⚡",
+            Element::Star => "★",
+            Element::Time => "⏳",
+            Element::Dream => "☾",
         }
     }
 }
@@ -221,7 +261,7 @@ mod tests {
                 assert_ne!(a.symbol(), b.symbol());
             }
         }
-        assert_eq!(Element::ALL.len(), 15);
+        assert_eq!(Element::ALL.len(), 20);
     }
 
     #[test]
@@ -256,7 +296,16 @@ mod tests {
 
     #[test]
     fn every_new_element_fits_the_matrix() {
-        for e in [Element::Sound, Element::Blood, Element::Ice] {
+        for e in [
+            Element::Sound,
+            Element::Blood,
+            Element::Ice,
+            Element::Void,
+            Element::Chaos,
+            Element::Star,
+            Element::Time,
+            Element::Dream,
+        ] {
             assert!(!e.weak_to().is_empty(), "у {} нет слабостей", e.name());
             assert!(!e.strong_against().is_empty());
         }

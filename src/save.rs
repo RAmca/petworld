@@ -14,11 +14,11 @@ use crate::egg::{Egg, Gacha};
 use crate::expedition::Expedition;
 use crate::game::{GameState, Player, Squad, Stats};
 use crate::inventory::Inventory;
-use crate::pet::{AbilityInstance, Care, Pet};
+use crate::pet::{AbilityInstance, Care, Pet, Sex};
 use crate::rng::Rng;
 use crate::shop::Shop;
 
-pub const SAVE_VERSION: u32 = 2;
+pub const SAVE_VERSION: u32 = 3;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).
@@ -131,7 +131,7 @@ pub fn to_save(gs: &GameState) -> String {
 
     for pet in &gs.pets {
         out.push_str(&format!(
-            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             pet.id,
             pet.species,
             clean(&pet.nickname),
@@ -161,6 +161,24 @@ pub fn to_save(gs: &GameState) -> String {
             pet.total_exp,
             pet.artifact.unwrap_or("-"),
             pet.variant.map(|e| e.key()).unwrap_or("-"),
+            pet.sex.key(),
+            pet.lineage,
+            pet.parents
+                .map(|(a, b)| format!("{},{}", a, b))
+                .unwrap_or_else(|| "-".to_string()),
+            pet.parent_names
+                .as_ref()
+                .map(|(a, b)| {
+                    format!(
+                        "{};{}",
+                        a.replace(['|', ';'], " "),
+                        b.replace(['|', ';'], " ")
+                    )
+                })
+                .unwrap_or_else(|| "-".to_string()),
+            pet.expedition_secs,
+            pet.neglect_secs,
+            pet.hate_trigger_secs,
         ));
         if !pet.abilities.is_empty() {
             let abil: Vec<String> = pet
@@ -174,14 +192,24 @@ pub fn to_save(gs: &GameState) -> String {
 
     for egg in &gs.eggs {
         out.push_str(&format!(
-            "egg|{}|{}|{}|{}|{}|{}|{}\n",
+            "egg|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             egg.id,
             egg.rarity.key(),
             egg.species,
             join_u8(&egg.ivs),
             if egg.shiny { 1 } else { 0 },
             egg.laid_at,
-            egg.ready_at
+            egg.ready_at,
+            egg.sex.key(),
+            egg.lineage,
+            if egg.barren { 1 } else { 0 },
+            egg.parents
+                .map(|(a, b)| format!("{},{}", a, b))
+                .unwrap_or_else(|| "-".to_string()),
+            egg.parent_names
+                .as_ref()
+                .map(|(a, b)| format!("{};{}", a, b))
+                .unwrap_or_else(|| "-".to_string())
         ));
     }
 
@@ -206,6 +234,12 @@ pub fn to_save(gs: &GameState) -> String {
         gs.stats.expeditions,
         gs.stats.coins_earned
     ));
+    let pairs: Vec<String> = gs
+        .bred_pairs
+        .iter()
+        .map(|p| format!("{}:{}:{}", p.a, p.b, p.children))
+        .collect();
+    out.push_str(&format!("pairs|{}\n", pairs.join(",")));
     let bosses: Vec<String> = gs
         .stats
         .bosses_beaten
@@ -294,6 +328,7 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         last_event_kind: None,
         breeding_ready_at: 0,
         ritual_ready_at: 0,
+        bred_pairs: Vec::new(),
         offline_report: Vec::new(),
     };
 
@@ -441,6 +476,33 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                 if variant_key != "-" {
                     pet.variant = crate::element::Element::parse(variant_key);
                 }
+                pet.sex = Sex::parse(parts.get(23).unwrap_or(&"m"));
+                let lineage: f32 = parts.get(24).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                pet.lineage = lineage.clamp(0.0, 0.3);
+                if let Some(raw) = parts.get(25) {
+                    if *raw != "-" {
+                        let mut it = raw.split(',');
+                        if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                                pet.parents = Some((a, b));
+                            }
+                        }
+                    }
+                }
+                if let Some(raw) = parts.get(26) {
+                    if *raw != "-" {
+                        let mut it = raw.split(';');
+                        if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                            pet.parent_names = Some((a.to_string(), b.to_string()));
+                        }
+                    }
+                }
+                pet.expedition_secs = parts.get(27).and_then(|v| v.parse().ok()).unwrap_or(0);
+                pet.neglect_secs = parts.get(28).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                pet.hate_trigger_secs = parts
+                    .get(29)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(72 * crate::time::HOUR);
                 pet.nickname = nickname.clone();
                 pet.abilities.clear();
                 gs.pets.push(pet);
@@ -471,7 +533,7 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     return Err(err("неизвестный вид яйца"));
                 }
                 let ivs = parse_u8_list(parts[4], 4);
-                let egg = Egg {
+                let mut egg = Egg {
                     id: parts[1].parse().unwrap_or(0),
                     rarity,
                     species,
@@ -479,7 +541,30 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     shiny: parts[5] == "1",
                     laid_at: parts[6].parse().unwrap_or(now),
                     ready_at: parts[7].parse().unwrap_or(now),
+                    sex: Sex::parse(parts.get(8).unwrap_or(&"m")),
+                    lineage: parts.get(9).and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                    barren: parts.get(10) == Some(&"1"),
+                    parents: None,
+                    parent_names: None,
                 };
+                if let Some(raw) = parts.get(11) {
+                    if *raw != "-" {
+                        let mut it = raw.split(',');
+                        if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                                egg.parents = Some((a, b));
+                            }
+                        }
+                    }
+                }
+                if let Some(raw) = parts.get(12) {
+                    if *raw != "-" {
+                        let mut it = raw.split(';');
+                        if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                            egg.parent_names = Some((a.to_string(), b.to_string()));
+                        }
+                    }
+                }
                 gs.eggs.push(egg);
             }
             "expedition" => {
@@ -505,6 +590,25 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                 gs.stats.evolutions = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
                 gs.stats.expeditions = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
                 gs.stats.coins_earned = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            "pairs" => {
+                if let Some(list) = parts.get(1) {
+                    for entry in list.split(',') {
+                        let mut it = entry.split(':');
+                        let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else {
+                            continue;
+                        };
+                        if let (Ok(a), Ok(b), Ok(c)) =
+                            (a.parse::<u64>(), b.parse::<u64>(), c.parse::<u8>())
+                        {
+                            gs.bred_pairs.push(crate::game::PairRecord {
+                                a,
+                                b,
+                                children: c.min(2),
+                            });
+                        }
+                    }
+                }
             }
             "rare_bosses" => {
                 if let Some(list) = parts.get(1) {
@@ -657,6 +761,11 @@ mod tests {
             shiny: true,
             laid_at: 1000,
             ready_at: 2000,
+            sex: Sex::Female,
+            lineage: 0.08,
+            parents: Some((50, 51)),
+            parent_names: Some(("Мама".to_string(), "Папа".to_string())),
+            barren: false,
         });
         gs.expeditions.push(Expedition {
             id: 91,
@@ -755,6 +864,41 @@ mod tests {
         let text = "petworld|99\nplayer|Игрок|10\n";
         let err = from_save(text).unwrap_err();
         assert!(err.contains("более новой"), "неожиданная ошибка: {}", err);
+    }
+
+    #[test]
+    fn v3_keeps_sex_lineage_eggs_and_pairs() {
+        let mut gs = sample_game();
+        gs.pets[0].sex = Sex::Female;
+        gs.pets[0].lineage = 0.12;
+        gs.pets[0].parents = Some((1, 2));
+        gs.pets[0].parent_names = Some(("Мама".to_string(), "Папа".to_string()));
+        gs.pets[0].expedition_secs = 7200;
+        gs.pets[0].neglect_secs = 1234.5;
+        gs.pets[0].hate_trigger_secs = 80 * 3600;
+        if let Some(egg) = gs.eggs.first_mut() {
+            egg.sex = Sex::Male;
+            egg.lineage = 0.2;
+            egg.barren = true;
+            egg.parents = Some((1, 2));
+            egg.parent_names = Some(("Мама".to_string(), "Папа".to_string()));
+        }
+        gs.bred_pairs.push(crate::game::PairRecord {
+            a: 1,
+            b: 2,
+            children: 2,
+        });
+        let back = from_save(&to_save(&gs)).unwrap();
+        assert_eq!(back.pets[0].sex, Sex::Female);
+        assert!((back.pets[0].lineage - 0.12).abs() < 0.001);
+        assert_eq!(back.pets[0].parents, Some((1, 2)));
+        assert_eq!(back.pets[0].expedition_secs, 7200);
+        assert!((back.pets[0].neglect_secs - 1234.5).abs() < 0.01);
+        assert_eq!(back.eggs[0].sex, Sex::Male);
+        assert!(back.eggs[0].barren);
+        assert_eq!(back.eggs[0].parents, Some((1, 2)));
+        assert_eq!(back.bred_pairs.len(), 1);
+        assert_eq!(back.bred_pairs[0].children, 2);
     }
 
     #[test]

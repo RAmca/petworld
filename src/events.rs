@@ -102,6 +102,36 @@ pub static EVENTS: &[EventDef] = &[
         desc: "Вода замерзает на лету. Лёд и вода бьют особенно больно.",
     },
     EventDef {
+        id: "eclipse",
+        name: "Затмение",
+        elements: &[Element::Void, Element::Dark],
+        desc: "Солнце гаснет, и пустота с тьмой чувствуют себя как дома.",
+    },
+    EventDef {
+        id: "chaos_surge",
+        name: "Всплеск хаоса",
+        elements: &[Element::Chaos],
+        desc: "Законы мира временно не действуют. Хаос ликует.",
+    },
+    EventDef {
+        id: "starfall",
+        name: "Звёздопад",
+        elements: &[Element::Star, Element::Light],
+        desc: "Небо падает звёздами. Звёзды и свет бьют ярче.",
+    },
+    EventDef {
+        id: "time_distortion",
+        name: "Искажение времени",
+        elements: &[Element::Time, Element::Psychic],
+        desc: "Секунды растягиваются. Время и психология получают власть.",
+    },
+    EventDef {
+        id: "dream_mist",
+        name: "Сонный туман",
+        elements: &[Element::Dream, Element::Sound],
+        desc: "Туман шепчет колыбельные. Сон и звук убаюкивают всех.",
+    },
+    EventDef {
         id: "gale",
         name: "Ураганный ветер",
         elements: &[Element::Air, Element::Sound],
@@ -242,8 +272,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn fifteen_events_with_unique_ids() {
-        assert_eq!(EVENTS.len(), 15);
+    fn twenty_events_with_unique_ids() {
+        assert_eq!(EVENTS.len(), 20);
         let mut ids = HashSet::new();
         for e in EVENTS {
             assert!(ids.insert(e.id), "дубль события {}", e.id);
