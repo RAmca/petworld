@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    name: Сборка и тесты (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Сборка
+        run: cargo build --release --all-targets
+      - name: Тесты
+        run: cargo test --all-targets
+      - name: Автотест-прогон
+        run: cargo run --release -- --self-test 300
+        if: matrix.os == 'ubuntu-latest'

@@ -1,0 +1,1522 @@
+//! Состояние игры и все действия игрока.
+//!
+//! Модуль сознательно не знает ничего про терминал: интерфейс в `ui` просто
+//! дёргает методы и печатает результат. Так игровую логику можно тестировать
+//! и прогонять без интерактива.
+
+use std::collections::HashSet;
+
+use crate::battle::{Battle, Outcome};
+use crate::data::items::{
+    egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE,
+};
+use crate::data::species::Rarity;
+use crate::egg::{Egg, Gacha};
+use crate::expedition::Expedition;
+use crate::inventory::Inventory;
+use crate::pet::{evolution_level, exp_needed, Pet, MAX_LEVEL, MAX_STAGE};
+use crate::rng::Rng;
+use crate::shop::{OfferKind, Shop};
+use crate::time::now_secs;
+
+pub const MAX_PETS: usize = 12;
+pub const MAX_EGGS: usize = 6;
+pub const SQUAD_MAX: usize = 3;
+pub const MAX_SQUADS: usize = 5;
+pub const LOG_LINES: usize = 60;
+/// Сколько часов оффлайна отыгрывается по уходу (походы и яйца идут без ограничений).
+pub const OFFLINE_CAP_HOURS: f32 = 12.0;
+
+#[derive(Clone, Debug)]
+pub struct Squad {
+    pub name: String,
+    pub members: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub battles_won: u32,
+    pub battles_lost: u32,
+    pub eggs_hatched: u32,
+    pub evolutions: u32,
+    pub expeditions: u32,
+    pub coins_earned: u64,
+    pub bosses_beaten: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Player {
+    pub name: String,
+    pub inventory: Inventory,
+    pub gacha: Gacha,
+}
+
+#[derive(Clone, Debug)]
+pub struct GameState {
+    pub player: Player,
+    pub pets: Vec<Pet>,
+    pub eggs: Vec<Egg>,
+    pub squads: Vec<Squad>,
+    pub active_squad: usize,
+    pub expeditions: Vec<Expedition>,
+    pub shop: Shop,
+    pub battle: Option<Battle>,
+    pub battle_rewards_applied: bool,
+    pub last_tick: u64,
+    pub created_at: u64,
+    pub next_id: u64,
+    pub log: Vec<String>,
+    pub stats: Stats,
+    pub rng: Rng,
+    /// Итог последнего оффлайн-периода, показывается на главном экране.
+    pub offline_report: Vec<String>,
+}
+
+impl GameState {
+    pub fn new(player_name: &str) -> GameState {
+        let now = now_secs();
+        let mut gs = GameState {
+            player: Player {
+                name: player_name.to_string(),
+                inventory: Inventory::starting(),
+                gacha: Gacha::default(),
+            },
+            pets: Vec::new(),
+            eggs: Vec::new(),
+            squads: vec![Squad {
+                name: "Основной".to_string(),
+                members: Vec::new(),
+            }],
+            active_squad: 0,
+            expeditions: Vec::new(),
+            shop: Shop::empty(),
+            battle: None,
+            battle_rewards_applied: false,
+            last_tick: now,
+            created_at: now,
+            next_id: 1,
+            log: Vec::new(),
+            stats: Stats::default(),
+            rng: Rng::from_time(),
+            offline_report: Vec::new(),
+        };
+        // стартовое яйцо вылупляется почти сразу — чтобы не ждать 15 минут
+        let starter_id = gs.new_id();
+        let mut starter = Egg::new(starter_id, Rarity::Common, &mut gs.rng, now);
+        starter.ready_at = now + 45;
+        starter.rarity = Rarity::Common;
+        gs.eggs.push(starter);
+        gs.player.inventory.add_potion(Potion::Incubator, 1);
+        gs.shop.ensure_fresh(now);
+        gs.log
+            .push("Добро пожаловать в Петровский мир!".to_string());
+        gs.log
+            .push("Яйцо уже в инкубаторе. Загляните в «Инкубатор» через минуту.".to_string());
+        gs
+    }
+
+    // ------------------------------------------------------------ утилиты ---
+
+    pub fn new_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn log(&mut self, line: impl Into<String>) {
+        self.log.push(line.into());
+        if self.log.len() > LOG_LINES {
+            self.log.remove(0);
+        }
+    }
+
+    pub fn pet(&self, id: u64) -> Option<&Pet> {
+        self.pets.iter().find(|p| p.id == id)
+    }
+
+    pub fn pet_mut(&mut self, id: u64) -> Option<&mut Pet> {
+        self.pets.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn squad_pets(&self) -> Vec<&Pet> {
+        let squad = &self.squads[self.active_squad.min(self.squads.len() - 1)];
+        squad
+            .members
+            .iter()
+            .filter_map(|id| self.pet(*id))
+            .collect()
+    }
+
+    pub fn squad_ids(&self) -> Vec<u64> {
+        self.squads[self.active_squad.min(self.squads.len() - 1)]
+            .members
+            .clone()
+    }
+
+    pub fn pets_on_expedition(&self) -> HashSet<u64> {
+        self.expeditions
+            .iter()
+            .flat_map(|e| e.members.iter().copied())
+            .collect()
+    }
+
+    pub fn pet_available(&self, id: u64) -> bool {
+        !self.pets_on_expedition().contains(&id)
+    }
+
+    pub fn squad_avg_level(&self) -> f32 {
+        let pets = self.squad_pets();
+        if pets.is_empty() {
+            return 0.0;
+        }
+        pets.iter().map(|p| p.level as f32).sum::<f32>() / pets.len() as f32
+    }
+
+    pub fn eggs_ready(&self, now: u64) -> usize {
+        self.eggs.iter().filter(|e| e.is_ready(now)).count()
+    }
+
+    /// Питомцы, которым пора эволюционировать.
+    pub fn ready_to_evolve(&self) -> Vec<u64> {
+        self.pets
+            .iter()
+            .filter(|p| p.is_ready_to_evolve() && p.stage < MAX_STAGE)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    // -------------------------------------------------------------- время ---
+
+    /// Прожить реальное время. Возвращает строки для журнала.
+    pub fn tick(&mut self, now: u64) -> Vec<String> {
+        let mut events = Vec::new();
+        if now <= self.last_tick {
+            self.shop.ensure_fresh(now);
+            return events;
+        }
+        let mut elapsed = now - self.last_tick;
+        self.last_tick = now;
+        // ограничиваем «голодный» оффлайн, но не забываем про него совсем
+        let care_secs = elapsed.min((OFFLINE_CAP_HOURS * 3600.0) as u64);
+        if elapsed > care_secs {
+            events.push(format!(
+                "Вас не было очень долго — питомцы пережили только {} часов в одиночестве.",
+                OFFLINE_CAP_HOURS as u32
+            ));
+            elapsed = care_secs;
+        }
+        let hours = elapsed as f32 / 3600.0;
+        let toy_bonus = self.player.inventory.toy_bonus();
+
+        if hours > 0.01 {
+            let mut sick = Vec::new();
+            let mut recovered = Vec::new();
+            let mut collapsed = Vec::new();
+            for pet in self.pets.iter_mut() {
+                let report = pet.tick_care(hours, toy_bonus);
+                if report.sick_started {
+                    sick.push(pet.display_name().to_string());
+                }
+                if report.recovered {
+                    recovered.push(pet.display_name().to_string());
+                }
+                if report.collapsed {
+                    collapsed.push(pet.display_name().to_string());
+                }
+            }
+            for name in sick {
+                events.push(format!("{} заболевает.", name));
+            }
+            for name in recovered {
+                events.push(format!("{} идёт на поправку.", name));
+            }
+            for name in collapsed {
+                events.push(format!("{} еле держится на ногах!", name));
+            }
+
+            // питомцы, которые сбежали от полного запущения
+            let run_away: Vec<u64> = self
+                .pets
+                .iter()
+                .filter(|p| p.has_run_away())
+                .map(|p| p.id)
+                .collect();
+            for id in run_away {
+                if let Some(pos) = self.pets.iter().position(|p| p.id == id) {
+                    let name = self.pets[pos].display_name().to_string();
+                    self.pets.remove(pos);
+                    for squad in self.squads.iter_mut() {
+                        squad.members.retain(|m| *m != id);
+                    }
+                    let line = format!("{} пропадает без следа…", name);
+                    events.push(line);
+                }
+            }
+        }
+
+        if self.shop.ensure_fresh(now) {
+            events.push("Витрины магазина обновились.".to_string());
+        }
+        for line in &events {
+            self.log(line.clone());
+        }
+        events
+    }
+
+    // --------------------------------------------------------------- уход ---
+
+    fn care_step(
+        &mut self,
+        pet_id: u64,
+        f: impl FnOnce(&mut Pet) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let pet = self
+            .pets
+            .iter_mut()
+            .find(|p| p.id == pet_id)
+            .ok_or("Питомец не найден")?;
+        let msg = f(pet)?;
+        pet.care.clamp();
+        pet.bond = pet.bond.clamp(0.0, 100.0);
+        pet.hate_meter = pet.hate_meter.clamp(0.0, 100.0);
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn feed(&mut self, pet_id: u64) -> Result<String, String> {
+        if !self.player.inventory.take(Resource::Food, 1) {
+            return Err("Нет еды. Загляните в магазин или отправьте отряд за провизией.".into());
+        }
+        self.care_step(pet_id, |p| {
+            p.care.satiety += 28.0;
+            p.bond = (p.bond + 0.4).min(100.0);
+            p.hate_meter = (p.hate_meter - 0.5).max(0.0);
+            Ok(format!("{} ест с аппетитом.", p.display_name()))
+        })
+    }
+
+    pub fn water(&mut self, pet_id: u64) -> Result<String, String> {
+        if !self.player.inventory.take(Resource::Water, 1) {
+            return Err("Нет воды. Отправьте отряд к водопою.".into());
+        }
+        self.care_step(pet_id, |p| {
+            p.care.hydration += 32.0;
+            p.bond = (p.bond + 0.2).min(100.0);
+            Ok(format!("{} пьёт вдоволь.", p.display_name()))
+        })
+    }
+
+    pub fn play(&mut self, pet_id: u64) -> Result<String, String> {
+        self.care_step(pet_id, |p| {
+            if p.asleep {
+                return Err("Питомец спит. Сначала разбудите.".into());
+            }
+            if p.care.vigor < 10.0 {
+                return Err("Слишком устал для игр.".into());
+            }
+            p.care.joy += 18.0;
+            p.care.vigor -= 8.0;
+            p.bond = (p.bond + 2.0).min(100.0);
+            p.hate_meter = (p.hate_meter - 0.6).max(0.0);
+            p.play_sessions += 1;
+            Ok(format!(
+                "Вы поиграли с {} — настроение выросло.",
+                p.display_name()
+            ))
+        })
+    }
+
+    pub fn pat(&mut self, pet_id: u64) -> Result<String, String> {
+        self.care_step(pet_id, |p| {
+            p.care.joy += 7.0;
+            p.bond = (p.bond + 1.2).min(100.0);
+            p.hate_meter = (p.hate_meter - 0.4).max(0.0);
+            Ok(format!("{} довольно урчит.", p.display_name()))
+        })
+    }
+
+    pub fn wash(&mut self, pet_id: u64) -> Result<String, String> {
+        self.care_step(pet_id, |p| {
+            p.care.hygiene += 42.0;
+            p.care.vigor -= 5.0;
+            p.care.joy -= 3.0;
+            Ok(format!("{} чистый и свежий.", p.display_name()))
+        })
+    }
+
+    pub fn scold(&mut self, pet_id: u64) -> Result<String, String> {
+        self.care_step(pet_id, |p| {
+            p.care.joy -= 18.0;
+            p.bond = (p.bond - 4.0).max(0.0);
+            p.hate_meter += 12.0;
+            Ok(format!(
+                "Вы накричали на {}. Кажется, это запомнится надолго…",
+                p.display_name()
+            ))
+        })
+    }
+
+    pub fn toggle_sleep(&mut self, pet_id: u64) -> Result<String, String> {
+        self.care_step(pet_id, |p| {
+            p.asleep = !p.asleep;
+            let msg = if p.asleep {
+                format!("{} укладывается спать.", p.display_name())
+            } else {
+                format!("{} просыпается.", p.display_name())
+            };
+            Ok(msg)
+        })
+    }
+
+    pub fn give_toy(&mut self, pet_id: u64, toy_id: &str) -> Result<String, String> {
+        if !self.player.inventory.has_toy(toy_id) {
+            return Err("Такой игрушки нет. Купите её в магазине.".into());
+        }
+        let toy = crate::data::toy(toy_id).ok_or("Неизвестная игрушка")?;
+        let joy = toy.joy;
+        let bond = toy.bond;
+        let name = toy.name;
+        self.care_step(pet_id, |p| {
+            if p.asleep {
+                return Err("Питомец спит — не до игрушек.".into());
+            }
+            p.care.joy += joy;
+            p.care.vigor -= 4.0;
+            p.bond = (p.bond + bond).min(100.0);
+            p.play_sessions += 1;
+            Ok(format!("{} играет с «{}».", p.display_name(), name))
+        })
+    }
+
+    pub fn train(&mut self, pet_id: u64) -> Result<String, String> {
+        let inv = &mut self.player.inventory;
+        if inv.count(Resource::Food) < 2 || inv.count(Resource::Water) < 2 {
+            return Err("Для тренировки нужно 2 еды и 2 воды.".into());
+        }
+        if inv.coins < 20 {
+            return Err("Нужно 20 монет на снаряды и инвентарь.".into());
+        }
+        inv.take(Resource::Food, 2);
+        inv.take(Resource::Water, 2);
+        inv.spend_coins(20);
+        let mut level_msgs = Vec::new();
+        let pet = self
+            .pets
+            .iter_mut()
+            .find(|p| p.id == pet_id)
+            .ok_or("Питомец не найден")?;
+        if pet.asleep {
+            return Err("Спящий питомец не тренируется.".into());
+        }
+        if pet.care.vigor < 15.0 {
+            return Err("Питомец слишком устал.".into());
+        }
+        let exp = 40 + pet.level * 8;
+        pet.care.vigor -= 8.0;
+        pet.care.satiety -= 4.0;
+        pet.care.hydration -= 4.0;
+        if pet.care.satiety < 20.0 {
+            pet.hate_meter = (pet.hate_meter + 2.0).min(100.0);
+        }
+        pet.care.clamp();
+        let levels = pet.gain_exp(exp);
+        let name = pet.display_name().to_string();
+        if !levels.is_empty() {
+            level_msgs.push(format!(
+                "{} достиг(ла) {} уровня!",
+                name,
+                levels.last().copied().unwrap()
+            ));
+            let learned = pet.refresh_abilities();
+            if !learned.is_empty() {
+                level_msgs.push(format!("Новые приёмы: {}", learned.join(", ")));
+            }
+            if pet.is_ready_to_evolve() {
+                level_msgs.push(format!("{}: доступна эволюция!", name));
+            }
+        }
+        let msg = format!("Тренировка окончена: {} получает {} опыта.", name, exp);
+        self.log(msg.clone());
+        for l in level_msgs {
+            self.log(l);
+        }
+        Ok(msg)
+    }
+
+    pub fn rename_pet(&mut self, pet_id: u64, new_name: &str) -> Result<String, String> {
+        let clean: String = new_name
+            .chars()
+            .filter(|c| !c.is_control() && *c != '|')
+            .take(24)
+            .collect();
+        let clean = clean.trim().to_string();
+        if clean.is_empty() {
+            return Err("Имя не может быть пустым.".into());
+        }
+        let pet = self.pet_mut(pet_id).ok_or("Питомец не найден")?;
+        pet.nickname = clean.clone();
+        self.log(format!("Теперь питомца зовут «{}».", clean));
+        Ok(format!("Питомец переименован в «{}».", clean))
+    }
+
+    pub fn equip_artifact(&mut self, pet_id: u64, artifact_id: &str) -> Result<String, String> {
+        let art = crate::data::artifact(artifact_id).ok_or("Неизвестная реликвия")?;
+        self.pet(pet_id).ok_or("Питомец не найден")?;
+        if !self.player.inventory.has_artifact(art.id) {
+            return Err("Такой реликвии нет в коллекции.".into());
+        }
+        if let Some(other) = self
+            .pets
+            .iter()
+            .find(|p| p.id != pet_id && p.artifact == Some(art.id))
+        {
+            return Err(format!("Реликвия уже надета на {}.", other.display_name()));
+        }
+        let pet = self.pet_mut(pet_id).unwrap();
+        pet.artifact = Some(art.id);
+        let msg = format!("{} надевает «{}».", pet.display_name(), art.name);
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn unequip_artifact(&mut self, pet_id: u64) -> Result<String, String> {
+        let pet = self.pet_mut(pet_id).ok_or("Питомец не найден")?;
+        match pet.artifact.take() {
+            Some(id) => {
+                let name = crate::data::artifact(id)
+                    .map(|a| a.name)
+                    .unwrap_or("реликвия");
+                let msg = format!("{} снимает «{}».", pet.display_name(), name);
+                self.log(msg.clone());
+                Ok(msg)
+            }
+            None => Err("На питомце нет реликвии.".into()),
+        }
+    }
+
+    pub fn evolve_pet(&mut self, pet_id: u64) -> Result<String, String> {
+        let (need_cry, need_ess) = {
+            let pet = self.pet(pet_id).ok_or("Питомец не найден")?;
+            if pet.stage >= crate::pet::MAX_STAGE {
+                return Err("Это уже предельная форма.".into());
+            }
+            if !pet.is_ready_to_evolve() {
+                let lvl = evolution_level(pet.stage).unwrap_or(MAX_LEVEL);
+                return Err(format!(
+                    "Для следующей стадии нужен {} уровень (сейчас {}).",
+                    lvl, pet.level
+                ));
+            }
+            pet.evolution_cost()
+        };
+        if self.player.inventory.count(Resource::Crystal) < need_cry
+            || self.player.inventory.count(Resource::Essence) < need_ess
+        {
+            return Err(format!(
+                "Нужно {} кристаллов и {} эссенции.",
+                need_cry, need_ess
+            ));
+        }
+        self.player.inventory.take(Resource::Crystal, need_cry);
+        self.player.inventory.take(Resource::Essence, need_ess);
+        let (msg, name, stage_now, next_level) = {
+            let pet = self.pet_mut(pet_id).unwrap();
+            let msg = pet.evolve().ok_or("Эволюция невозможна")?;
+            let name = pet.display_name().to_string();
+            let stage_now = pet.stage;
+            (msg, name, stage_now, evolution_level(stage_now))
+        };
+        self.stats.evolutions += 1;
+        self.log(msg.clone());
+        if let Some(next_lvl) = next_level {
+            self.log(format!(
+                "{} теперь «{}». Следующая эволюция — на {} уровне.",
+                name,
+                crate::pet::stage_name(stage_now),
+                next_lvl
+            ));
+        }
+        Ok(msg)
+    }
+
+    pub fn upgrade_ability(&mut self, pet_id: u64, idx: usize) -> Result<String, String> {
+        let needs = {
+            let pet = self.pet(pet_id).ok_or("Питомец не найден")?;
+            let inst = pet.abilities.get(idx).ok_or("Нет такого приёма")?;
+            inst.upgrade_cost()
+                .ok_or("Приём уже максимального уровня")?
+        };
+        let (ess, cry) = needs;
+        if self.player.inventory.count(Resource::Essence) < ess
+            || self.player.inventory.count(Resource::Crystal) < cry
+        {
+            return Err(format!("Нужно {} эссенции и {} кристаллов.", ess, cry));
+        }
+        self.player.inventory.take(Resource::Essence, ess);
+        self.player.inventory.take(Resource::Crystal, cry);
+        let pet = self.pet_mut(pet_id).unwrap();
+        let inst = pet.abilities.get_mut(idx).ok_or("Нет такого приёма")?;
+        inst.level += 1;
+        let msg = format!(
+            "«{}» улучшен до уровня {}. Сила выросла.",
+            inst.def().name,
+            inst.level
+        );
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn use_potion_on(&mut self, pet_id: u64, potion: Potion) -> Result<String, String> {
+        if self.player.inventory.potion_count(potion) == 0 {
+            return Err("Такого зелья нет в запасах.".into());
+        }
+        match potion.effect() {
+            PotionEffect::HatchBoost(_) => {
+                return Err("Это зелье применяется к яйцу в инкубаторе.".into())
+            }
+            _ => {}
+        }
+        self.player.inventory.use_potion(potion);
+        self.care_step(pet_id, |p| match potion.effect() {
+            PotionEffect::Health(h) => {
+                p.care.health += h;
+                let cured = p.sick;
+                p.sick = false;
+                Ok(if cured {
+                    format!("{} снова в форме.", p.display_name())
+                } else {
+                    format!("{} чувствует себя лучше.", p.display_name())
+                })
+            }
+            PotionEffect::Joy(j) => {
+                p.care.joy += j;
+                p.hate_meter = (p.hate_meter - 3.0).max(0.0);
+                Ok(format!("{} повеселел.", p.display_name()))
+            }
+            PotionEffect::Satiety(s) => {
+                p.care.satiety += s;
+                Ok(format!("{} перекусывает.", p.display_name()))
+            }
+            PotionEffect::Vigor(v) => {
+                p.care.vigor += v;
+                p.care.joy += 10.0;
+                Ok(format!("{} бодр и рвётся в бой.", p.display_name()))
+            }
+            PotionEffect::HatchBoost(_) => unreachable!(),
+        })
+    }
+
+    // --------------------------------------------------------------- яйца ---
+
+    pub fn incubate_egg(&mut self, egg_id: u64) -> Result<String, String> {
+        if self.player.inventory.potion_count(Potion::Incubator) == 0 {
+            return Err("Нет инкубатор-ускорителя.".into());
+        }
+        let egg = self
+            .eggs
+            .iter_mut()
+            .find(|e| e.id == egg_id)
+            .ok_or("Яйцо не найдено")?;
+        if egg.is_ready(now_secs()) {
+            return Err("Яйцо уже готово — просто вылупите его.".into());
+        }
+        egg.speed_up(25 * 60);
+        self.player.inventory.use_potion(Potion::Incubator);
+        let msg = format!(
+            "Высиживание ускорено. Осталось {}",
+            crate::time::fmt_len(egg.time_left(now_secs()))
+        );
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn hatch_egg(&mut self, egg_id: u64, now: u64) -> Result<String, String> {
+        if self.pets.len() >= MAX_PETS {
+            return Err(format!("Вольер переполнен ({} питомцев).", MAX_PETS));
+        }
+        let pos = self
+            .eggs
+            .iter()
+            .position(|e| e.id == egg_id)
+            .ok_or("Яйцо не найдено")?;
+        if !self.eggs[pos].is_ready(now) {
+            return Err(format!(
+                "Яйцо ещё не готово: осталось {}.",
+                crate::time::fmt_len(self.eggs[pos].time_left(now))
+            ));
+        }
+        let egg = self.eggs.remove(pos);
+        let pet_id = self.new_id();
+        let mut pet = egg.hatch(pet_id);
+        pet.eggs_hatched += 1;
+        let rarity = egg.rarity;
+        let shiny = egg.shiny;
+        let name = pet.display_name().to_string();
+        let element = pet.element();
+        self.pets.push(pet);
+        self.stats.eggs_hatched += 1;
+        let mut msg = format!(
+            "Из {} вылупился {} — {} [{}]!",
+            rarity.egg_name(),
+            name,
+            crate::pet::stage_name(2),
+            element.name()
+        );
+        if shiny {
+            msg.push_str("\n  ✦ Это блестящая (shiny) особь! Характеристики чуть выше.");
+        }
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn buy_gacha(&mut self, now: u64) -> Result<String, String> {
+        if self.eggs.len() >= MAX_EGGS {
+            return Err(format!("Инкубатор заполнен ({} яиц).", MAX_EGGS));
+        }
+        if !self.player.inventory.spend_coins(GACHA_PRICE) {
+            return Err(format!("Нужно {} монет.", GACHA_PRICE));
+        }
+        let rarity = self.player.gacha.roll(&mut self.rng);
+        let id = self.new_id();
+        let egg = Egg::new(id, rarity, &mut self.rng, now);
+        self.eggs.push(egg);
+        let msg = format!(
+            "Гача-яйцо: выпало {} ({}). Поглядим, кто там…",
+            rarity.egg_name(),
+            rarity.name()
+        );
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn next_egg_id(&mut self) -> u64 {
+        self.new_id()
+    }
+
+    pub fn add_egg(&mut self, mut egg: Egg) -> Result<(), String> {
+        if self.eggs.len() >= MAX_EGGS {
+            return Err("Инкубатор переполнен".into());
+        }
+        egg.id = self.next_egg_id();
+        self.eggs.push(egg);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- магазин ---
+
+    pub fn shop_buy(&mut self, hourly: bool, idx: usize, now: u64) -> Result<String, String> {
+        self.shop.ensure_fresh(now);
+        let list = if hourly {
+            &self.shop.hourly
+        } else {
+            &self.shop.daily
+        };
+        let offer = list.get(idx).ok_or("Нет такого товара")?.clone();
+        if offer.stock == 0 {
+            return Err("Товар распродан до обновления.".into());
+        }
+        if matches!(offer.kind, OfferKind::Egg(_) | OfferKind::Gacha) && self.eggs.len() >= MAX_EGGS
+        {
+            return Err(format!("Инкубатор заполнен ({} яиц).", MAX_EGGS));
+        }
+        if let OfferKind::Toy(id) = offer.kind {
+            if self.player.inventory.has_toy(id) {
+                return Err("Такая игрушка уже есть.".into());
+            }
+        }
+        if let OfferKind::Artifact(id) = offer.kind {
+            if self.player.inventory.has_artifact(id) {
+                return Err("Такая реликвия уже есть.".into());
+            }
+        }
+        if !self.player.inventory.spend_coins(offer.price) {
+            return Err(format!("Не хватает монет: нужно {}.", offer.price));
+        }
+        let bought = self.shop.buy(hourly, idx)?;
+        let msg = match bought.kind.clone() {
+            OfferKind::Resource(res, n) => {
+                self.player.inventory.add(res, n);
+                format!("Куплено: {} ×{}.", res.name(), n)
+            }
+            OfferKind::Potion(p, n) => {
+                self.player.inventory.add_potion(p, n);
+                format!("Куплено: {} ×{}.", p.name(), n)
+            }
+            OfferKind::Toy(id) => {
+                self.player.inventory.add_toy(id);
+                let name = crate::data::toy(id).map(|t| t.name).unwrap_or("Игрушка");
+                format!("Куплена игрушка «{}».", name)
+            }
+            OfferKind::Egg(rarity) => {
+                let id = self.new_id();
+                let egg = Egg::new(id, rarity, &mut self.rng, now);
+                let title = egg.title().to_string();
+                self.eggs.push(egg);
+                format!("Куплено яйцо: {}.", title)
+            }
+            OfferKind::Gacha => {
+                let rarity = self.player.gacha.roll(&mut self.rng);
+                let id = self.new_id();
+                let egg = Egg::new(id, rarity, &mut self.rng, now);
+                let title = egg.title().to_string();
+                self.eggs.push(egg);
+                format!("Гача-яйцо: выпало {}.", title)
+            }
+            OfferKind::Artifact(id) => {
+                self.player.inventory.add_artifact(id);
+                let name = crate::data::artifact(id)
+                    .map(|a| a.name)
+                    .unwrap_or("реликвия");
+                format!("Куплена реликвия «{}». Наденьте её на питомца.", name)
+            }
+        };
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn shop_sell(&mut self, res: Resource, amount: u32, now: u64) -> Result<String, String> {
+        self.shop.ensure_fresh(now);
+        if amount == 0 {
+            return Err("Сколько продавать?".into());
+        }
+        if !self.player.inventory.take(res, amount) {
+            return Err("Столько нет в запасах.".into());
+        }
+        let price = self.shop.sell_price(res);
+        let total = price * amount as u64;
+        self.player.inventory.add_coins(total);
+        self.stats.coins_earned += total;
+        let msg = format!("Продано {} ×{} за {} монет.", res.name(), amount, total);
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    // -------------------------------------------------------------- отряды ---
+
+    pub fn create_squad(&mut self, name: &str) -> Result<String, String> {
+        if self.squads.len() >= MAX_SQUADS {
+            return Err(format!("Больше {} отрядов не создать.", MAX_SQUADS));
+        }
+        let clean: String = name
+            .chars()
+            .filter(|c| !c.is_control() && *c != '|')
+            .take(20)
+            .collect();
+        let clean = if clean.trim().is_empty() {
+            format!("Отряд {}", self.squads.len() + 1)
+        } else {
+            clean.trim().to_string()
+        };
+        self.squads.push(Squad {
+            name: clean.clone(),
+            members: Vec::new(),
+        });
+        self.log(format!("Создан отряд «{}».", clean));
+        Ok(format!("Отряд «{}» создан.", clean))
+    }
+
+    pub fn set_active_squad(&mut self, idx: usize) -> Result<String, String> {
+        if idx >= self.squads.len() {
+            return Err("Нет такого отряда.".into());
+        }
+        self.active_squad = idx;
+        Ok(format!("Активный отряд: «{}».", self.squads[idx].name))
+    }
+
+    pub fn squad_add(&mut self, pet_id: u64) -> Result<String, String> {
+        self.pet(pet_id).ok_or("Питомец не найден")?;
+        let idx = self.active_squad;
+        let name = self.squads[idx].name.clone();
+        if self.squads[idx].members.contains(&pet_id) {
+            return Err("Питомец уже в этом отряде.".into());
+        }
+        if self.squads[idx].members.len() >= SQUAD_MAX {
+            return Err(format!("В отряде может быть до {} питомцев.", SQUAD_MAX));
+        }
+        self.squads[idx].members.push(pet_id);
+        let pname = self.pet(pet_id).unwrap().display_name().to_string();
+        let msg = format!("{} в отряде «{}».", pname, name);
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn squad_remove(&mut self, pet_id: u64) -> Result<String, String> {
+        let idx = self.active_squad;
+        let before = self.squads[idx].members.len();
+        self.squads[idx].members.retain(|m| *m != pet_id);
+        if self.squads[idx].members.len() == before {
+            return Err("Питомца нет в этом отряде.".into());
+        }
+        Ok("Питомец убран из отряда.".to_string())
+    }
+
+    // ---------------------------------------------------------------- бои ---
+
+    pub fn start_battle(
+        &mut self,
+        zone_idx: usize,
+        boss: bool,
+        now: u64,
+    ) -> Result<String, String> {
+        if self.battle.is_some() {
+            return Err("Бой уже идёт.".into());
+        }
+        let squad_pets = self.squad_pets();
+        if squad_pets.is_empty() {
+            return Err("Сначала соберите отряд (экран «Отряд»).".into());
+        }
+        for p in &squad_pets {
+            p.can_battle()?;
+        }
+        let zone = crate::data::ZONES.get(zone_idx).ok_or("Нет такой зоны")?;
+        let avg = squad_pets.iter().map(|p| p.level).sum::<u32>() as f32 / squad_pets.len() as f32;
+        let need = if boss {
+            zone.boss.level.saturating_sub(1)
+        } else {
+            zone.req_level
+        };
+        if avg < need as f32 {
+            return Err(if boss {
+                format!(
+                    "Для босса нужен средний уровень отряда {} (сейчас {:.1}).",
+                    need, avg
+                )
+            } else {
+                format!(
+                    "Слишком опасно: нужен средний уровень отряда {} (сейчас {:.1}).",
+                    need, avg
+                )
+            });
+        }
+        let pets_owned: Vec<Pet> = squad_pets.into_iter().cloned().collect();
+        let refs: Vec<&Pet> = pets_owned.iter().collect();
+        let battle = Battle::new(zone_idx, boss, &refs, &mut self.rng);
+        self.battle = Some(battle);
+        self.battle_rewards_applied = false;
+        let _ = now;
+        Ok(format!(
+            "Бой начался: {}.",
+            if boss {
+                "босс зоны"
+            } else {
+                "мобы"
+            }
+        ))
+    }
+
+    pub fn battle_ability(&mut self, idx: usize) -> Result<(), String> {
+        let b = self.battle.as_mut().ok_or("Боя нет")?;
+        b.choose_ability(idx, &mut self.rng)?;
+        self.after_battle_step();
+        Ok(())
+    }
+
+    pub fn battle_switch(&mut self, idx: usize) -> Result<(), String> {
+        let b = self.battle.as_mut().ok_or("Боя нет")?;
+        b.switch(idx, &mut self.rng)?;
+        self.after_battle_step();
+        Ok(())
+    }
+
+    pub fn battle_potion(&mut self, potion: Potion) -> Result<(), String> {
+        if self.player.inventory.potion_count(potion) == 0 {
+            return Err("Зелья нет.".into());
+        }
+        {
+            let b = self.battle.as_mut().ok_or("Боя нет")?;
+            b.use_potion(potion, &mut self.rng)?;
+        }
+        self.player.inventory.use_potion(potion);
+        self.after_battle_step();
+        Ok(())
+    }
+
+    pub fn battle_flee(&mut self) -> Result<(), String> {
+        let b = self.battle.as_mut().ok_or("Боя нет")?;
+        b.flee(&mut self.rng)?;
+        self.after_battle_step();
+        Ok(())
+    }
+
+    pub fn close_battle(&mut self) {
+        self.battle = None;
+        self.battle_rewards_applied = false;
+    }
+
+    /// Если бой завершился — выдать награды и зафиксировать последствия.
+    fn after_battle_step(&mut self) {
+        let Some(mut battle) = self.battle.take() else {
+            return;
+        };
+        if battle.finished.is_some() && !self.battle_rewards_applied {
+            let outcome = battle.finished.clone().unwrap();
+            if outcome == Outcome::Victory {
+                battle.compute_rewards(&mut self.rng);
+                let rewards = battle.rewards.clone().unwrap_or_default();
+                self.player.inventory.add_coins(rewards.coins);
+                self.stats.coins_earned += rewards.coins;
+                for (res, n) in &rewards.loot {
+                    self.player.inventory.add(*res, *n);
+                }
+                if let Some(rarity) = rewards.egg {
+                    if self.eggs.len() < MAX_EGGS {
+                        let egg = Egg::new(self.new_id(), rarity, &mut self.rng, now_secs());
+                        self.eggs.push(egg);
+                    } else {
+                        self.player.inventory.add_coins(egg_price(rarity));
+                    }
+                }
+                self.stats.battles_won += 1;
+                let is_boss = battle.is_boss;
+                let zone_idx = battle.zone;
+                if is_boss && !self.stats.bosses_beaten.contains(&zone_idx) {
+                    self.stats.bosses_beaten.push(zone_idx);
+                    self.player.inventory.add(Resource::Crystal, 3);
+                    self.player.inventory.add(Resource::Essence, 2);
+                    self.log("Первый босс этой зоны! Бонус: 3 кристалла и 2 эссенции.");
+                    let fresh: Vec<&'static str> = crate::data::ARTIFACTS
+                        .iter()
+                        .filter(|a| !self.player.inventory.has_artifact(a.id))
+                        .map(|a| a.id)
+                        .collect();
+                    if !fresh.is_empty() {
+                        let pick = fresh[self.rng.pick_index(fresh.len())];
+                        self.player.inventory.add_artifact(pick);
+                        let name = crate::data::artifact(pick)
+                            .map(|a| a.name)
+                            .unwrap_or("реликвия");
+                        self.log(format!("Трофей босса: реликвия «{}».", name));
+                    } else {
+                        self.player.inventory.add(Resource::Crystal, 4);
+                        self.log("Все реликвии уже собраны — бонус: 4 кристалла.");
+                    }
+                }
+                // опыт всем участникам
+                let exp = rewards.exp;
+                let pet_ids: Vec<u64> = battle.squad.iter().filter_map(|c| c.pet_id).collect();
+                for id in &pet_ids {
+                    let mut lines = Vec::new();
+                    if let Some(pet) = self.pet_mut(*id) {
+                        let levels = pet.gain_exp(exp);
+                        if !levels.is_empty() {
+                            lines.push(format!(
+                                "{} достиг(ла) {} уровня!",
+                                pet.display_name(),
+                                levels.last().copied().unwrap()
+                            ));
+                            let learned = pet.refresh_abilities();
+                            if !learned.is_empty() {
+                                lines.push(format!("Новые приёмы: {}", learned.join(", ")));
+                            }
+                            if pet.is_ready_to_evolve() {
+                                lines.push(format!("{}: доступна эволюция!", pet.display_name()));
+                            }
+                        }
+                    }
+                    for line in lines {
+                        self.log(line);
+                    }
+                }
+                let summary = format!(
+                    "Победа! +{} монет, +{} опыта, добыча: {}.",
+                    rewards.coins,
+                    rewards.exp,
+                    describe_loot(&rewards.loot)
+                );
+                self.log(summary);
+            } else if outcome == Outcome::Defeat {
+                self.stats.battles_lost += 1;
+                self.log("Отряд потерпел поражение. Питомцы сильно устали…");
+            }
+
+            // последствия для ухода
+            let penalty = if outcome == Outcome::Defeat {
+                10.0
+            } else {
+                2.0
+            };
+            let pet_ids: Vec<u64> = battle.squad.iter().filter_map(|c| c.pet_id).collect();
+            for id in pet_ids {
+                if let Some(pet) = self.pet_mut(id) {
+                    pet.care.vigor -= 8.0;
+                    pet.care.health -= penalty;
+                    pet.care.satiety -= 4.0;
+                    pet.care.hydration -= 4.0;
+                    if outcome == Outcome::Defeat {
+                        pet.hate_meter = (pet.hate_meter + 2.0).min(100.0);
+                    } else {
+                        pet.battles_won += 1;
+                        pet.bond = (pet.bond + 2.0).min(100.0);
+                    }
+                    pet.care.clamp();
+                }
+            }
+            self.battle_rewards_applied = true;
+        }
+        self.battle = Some(battle);
+    }
+
+    // -------------------------------------------------------------- походы ---
+
+    pub fn start_expedition(
+        &mut self,
+        kind_idx: usize,
+        dur_idx: usize,
+        members: Vec<u64>,
+        now: u64,
+    ) -> Result<String, String> {
+        if members.is_empty() {
+            return Err("Поход без питомцев невозможен.".into());
+        }
+        if members.len() > SQUAD_MAX {
+            return Err(format!("В поход идёт не больше {} питомцев.", SQUAD_MAX));
+        }
+        let kind = EXPEDITIONS.get(kind_idx).ok_or("Нет такого похода")?;
+        if dur_idx >= EXPEDITION_DURATIONS.len() {
+            return Err("Нет такой длительности".into());
+        }
+        let busy = self.pets_on_expedition();
+        let mut msg_names = Vec::new();
+        for id in &members {
+            let pet = self.pet(*id).ok_or("Питомец не найден")?;
+            if busy.contains(id) {
+                return Err(format!("{} уже в походе.", pet.display_name()));
+            }
+            pet.can_expedition()?;
+            msg_names.push(pet.display_name().to_string());
+        }
+        let id = self.new_id();
+        let seed = self.rng.next_u64();
+        let exp = Expedition {
+            id,
+            kind: kind_idx,
+            dur_idx,
+            members: members.clone(),
+            started: now,
+            seed,
+        };
+        let line = format!(
+            "Отряд «{}» отправлен(ы) в поход «{}» на {}.",
+            msg_names.join(", "),
+            kind.name,
+            crate::time::fmt_len(exp.total_duration())
+        );
+        self.expeditions.push(exp);
+        self.log(line.clone());
+        Ok(line)
+    }
+
+    pub fn claim_expedition(&mut self, exp_id: u64, now: u64) -> Result<String, String> {
+        let pos = self
+            .expeditions
+            .iter()
+            .position(|e| e.id == exp_id)
+            .ok_or("Поход не найден")?;
+        if !self.expeditions[pos].is_done(now) {
+            return Err(format!(
+                "Поход ещё не закончен: осталось {}.",
+                crate::time::fmt_len(self.expeditions[pos].time_left(now))
+            ));
+        }
+        let exp = self.expeditions.remove(pos);
+        let member_ids = exp.members.clone();
+        let pets: Vec<Pet> = member_ids
+            .iter()
+            .filter_map(|id| self.pet(*id).cloned())
+            .collect();
+        let refs: Vec<&Pet> = pets.iter().collect();
+        let mut outcome = exp.resolve(&refs);
+
+        for (res, n) in &outcome.loot {
+            self.player.inventory.add(*res, *n);
+        }
+        self.player.inventory.add_coins(outcome.coins);
+        self.stats.coins_earned += outcome.coins;
+        for (potion, n) in &outcome.potions {
+            self.player.inventory.add_potion(*potion, *n);
+        }
+        if let Some(artifact_id) = outcome.artifact {
+            if self.player.inventory.add_artifact(artifact_id) {
+                let name = crate::data::artifact(artifact_id)
+                    .map(|a| a.name)
+                    .unwrap_or("реликвия");
+                outcome.lines.push(format!("Найдена реликвия «{}»!", name));
+            } else {
+                self.player.inventory.add_coins(400);
+                outcome
+                    .lines
+                    .push("Реликвия уже была — торговец дал 400 монет.".to_string());
+            }
+        }
+        if let Some(rarity) = outcome.egg {
+            if self.eggs.len() < MAX_EGGS {
+                let egg = Egg::new(self.new_id(), rarity, &mut self.rng, now);
+                let title = egg.title().to_string();
+                self.eggs.push(egg);
+                outcome.lines.push(format!("Найдено яйцо: {}!", title));
+            } else {
+                self.player.inventory.add_coins(egg_price(rarity));
+                outcome
+                    .lines
+                    .push("Инкубатор был полон — яйцо продано торговцу.".to_string());
+            }
+        }
+        for (id, dmg) in &outcome.injuries {
+            if let Some(pet) = self.pet_mut(*id) {
+                pet.care.health -= *dmg;
+                pet.care.clamp();
+            }
+        }
+        for (id, n) in &outcome.hate_up {
+            if let Some(pet) = self.pet_mut(*id) {
+                pet.hate_meter = (pet.hate_meter + *n).min(100.0);
+            }
+        }
+        for id in &member_ids {
+            if let Some(pet) = self.pet_mut(*id) {
+                pet.expeditions_done += 1;
+            }
+            let mut lines = Vec::new();
+            if let Some(pet) = self.pet_mut(*id) {
+                let levels = pet.gain_exp(outcome.exp);
+                if !levels.is_empty() {
+                    lines.push(format!(
+                        "{} достиг(ла) {} уровня!",
+                        pet.display_name(),
+                        levels.last().copied().unwrap()
+                    ));
+                    let learned = pet.refresh_abilities();
+                    if !learned.is_empty() {
+                        lines.push(format!("Новые приёмы: {}", learned.join(", ")));
+                    }
+                    if pet.is_ready_to_evolve() {
+                        lines.push(format!("{}: доступна эволюция!", pet.display_name()));
+                    }
+                }
+            }
+            for line in lines {
+                self.log(line);
+            }
+        }
+        self.stats.expeditions += 1;
+        let mut report = format!(
+            "Поход завершён: +{} монет, добыча {}.",
+            outcome.coins,
+            describe_loot(&outcome.loot)
+        );
+        if !outcome.potions.is_empty() {
+            let potions: Vec<String> = outcome
+                .potions
+                .iter()
+                .map(|(p, n)| format!("{} ×{}", p.name(), n))
+                .collect();
+            report.push_str(&format!(" Найдены зелья: {}.", potions.join(", ")));
+        }
+        for line in &outcome.lines {
+            report.push_str(&format!("\n{}", line));
+        }
+        self.log(report.clone());
+        Ok(report)
+    }
+
+    pub fn cancel_expedition(&mut self, exp_id: u64) -> Result<String, String> {
+        let pos = self
+            .expeditions
+            .iter()
+            .position(|e| e.id == exp_id)
+            .ok_or("Поход не найден")?;
+        let exp = self.expeditions.remove(pos);
+        for id in exp.members {
+            if let Some(pet) = self.pet_mut(id) {
+                pet.care.vigor -= 5.0;
+                pet.care.clamp();
+            }
+        }
+        let msg = "Отряд возвращён досрочно, без добычи.".to_string();
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    // ---------------------------------------------------------- статистика ---
+
+    pub fn vitals_line(&self) -> String {
+        format!(
+            "Питомцев: {}/{} · Яиц: {}/{} · Отряд: {}",
+            self.pets.len(),
+            MAX_PETS,
+            self.eggs.len(),
+            MAX_EGGS,
+            self.squads[self.active_squad.min(self.squads.len() - 1)].name
+        )
+    }
+
+    pub fn next_goal_hint(&self) -> String {
+        if self.pets.is_empty() {
+            if self.eggs_ready(now_secs()) > 0 {
+                return "Яйцо готово! Загляните в «Инкубатор» и вылупите питомца.".into();
+            }
+            return "Дождитесь, когда яйцо в инкубаторе будет готово.".into();
+        }
+        if self.ready_to_evolve().iter().any(|_| true) {
+            return "Кто-то готов к эволюции — экран «Питомцы».".into();
+        }
+        if self.squad_pets().is_empty() {
+            return "Соберите отряд из питомцев на экране «Отряд».".into();
+        }
+        if self.player.inventory.count(Resource::Food) < 2 {
+            return "Еда заканчивается — отправьте отряд в «Собирательство».".into();
+        }
+        let max_level = self.pets.iter().map(|p| p.level).max().unwrap_or(1);
+        let locked = crate::data::ZONES.iter().find(|z| z.req_level > max_level);
+        if let Some(z) = locked {
+            return format!("Открывается зона «{}» — прокачайте питомцев.", z.name);
+        }
+        "Всё хорошо! Загляните в магазин и на арену.".into()
+    }
+}
+
+pub fn describe_loot(loot: &[(Resource, u32)]) -> String {
+    if loot.is_empty() {
+        return "ничего".to_string();
+    }
+    loot.iter()
+        .map(|(r, n)| format!("{} {}", n, r.name().to_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Сколько опыта осталось до следующего уровня (для интерфейса).
+pub fn exp_progress(pet: &Pet) -> (u32, u32) {
+    (pet.exp, exp_needed(pet.level))
+}
+
+/// Проверка, что покупка возможна по цене.
+pub fn affordable(coins: u64, price: u64) -> bool {
+    coins >= price
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::species::SPECIES;
+
+    fn game_with_pets() -> GameState {
+        let mut gs = GameState::new("Тестер");
+        gs.eggs.clear();
+        for (i, sp) in SPECIES.iter().take(6).enumerate() {
+            let mut p = Pet::new(100 + i as u64, i, [6, 6, 6, 6], gs.last_tick);
+            p.stage = 3;
+            p.level = 10;
+            p.refresh_abilities();
+            gs.pets.push(p);
+            let _ = sp;
+        }
+        gs.pets[0].id = 100;
+        gs.squads[0].members = vec![100, 101, 102];
+        gs
+    }
+
+    #[test]
+    fn new_game_has_starter_egg() {
+        let gs = GameState::new("Игрок");
+        assert_eq!(gs.eggs.len(), 1);
+        assert!(gs.pets.is_empty());
+        assert!(gs.player.inventory.coins > 0);
+    }
+
+    #[test]
+    fn starter_egg_hatches_into_pet() {
+        let mut gs = GameState::new("Игрок");
+        let now = gs.eggs[0].ready_at + 1;
+        let id = gs.eggs[0].id;
+        let msg = gs.hatch_egg(id, now).unwrap();
+        assert!(msg.contains("вылупился"));
+        assert_eq!(gs.pets.len(), 1);
+        assert!(gs.eggs.is_empty());
+    }
+
+    #[test]
+    fn cannot_hatch_before_ready() {
+        let mut gs = GameState::new("Игрок");
+        let id = gs.eggs[0].id;
+        assert!(gs.hatch_egg(id, 0).is_err());
+    }
+
+    #[test]
+    fn care_consumes_resources() {
+        let mut gs = game_with_pets();
+        let food_before = gs.player.inventory.count(Resource::Food);
+        gs.pets[0].care.satiety = 10.0;
+        gs.feed(100).unwrap();
+        assert_eq!(gs.player.inventory.count(Resource::Food), food_before - 1);
+        assert!(gs.pets[0].care.satiety > 10.0);
+    }
+
+    #[test]
+    fn feeding_without_food_fails() {
+        let mut gs = game_with_pets();
+        gs.player
+            .inventory
+            .take(Resource::Food, gs.player.inventory.count(Resource::Food));
+        assert!(gs.feed(100).is_err());
+        assert!(gs.player.inventory.count(Resource::Food) == 0);
+    }
+
+    #[test]
+    fn scolding_raises_hate() {
+        let mut gs = game_with_pets();
+        let before = gs.pets[0].hate_meter;
+        gs.scold(100).unwrap();
+        assert!(gs.pets[0].hate_meter > before);
+    }
+
+    #[test]
+    fn squad_capacity_is_limited() {
+        let mut gs = game_with_pets();
+        gs.squads[0].members.clear();
+        gs.squad_add(100).unwrap();
+        gs.squad_add(101).unwrap();
+        gs.squad_add(102).unwrap();
+        assert!(gs.squad_add(103).is_err());
+    }
+
+    #[test]
+    fn training_grants_exp_and_costs() {
+        let mut gs = game_with_pets();
+        let food = gs.player.inventory.count(Resource::Food);
+        gs.pets[0].level = 1;
+        gs.train(100).unwrap();
+        assert!(gs.pets[0].level >= 2);
+        assert_eq!(gs.player.inventory.count(Resource::Food), food - 2);
+    }
+
+    #[test]
+    fn battle_is_playable_through_game_state() {
+        let mut gs = game_with_pets();
+        gs.start_battle(0, false, now_secs()).unwrap();
+        let mut guard = 0;
+        while gs
+            .battle
+            .as_ref()
+            .map(|b| b.finished.is_none())
+            .unwrap_or(false)
+            && guard < 100
+        {
+            let _ = gs.battle_ability(0);
+            guard += 1;
+        }
+        let battle = gs.battle.as_ref().unwrap();
+        assert!(battle.finished.is_some());
+        assert!(gs.battle_rewards_applied);
+        let coins = gs.player.inventory.coins;
+        assert!(coins > 0);
+    }
+
+    #[test]
+    fn expedition_flow_works() {
+        let mut gs = game_with_pets();
+        let now = now_secs();
+        gs.start_expedition(0, 0, vec![100, 101], now).unwrap();
+        assert!(
+            gs.start_expedition(0, 0, vec![100], now).is_err(),
+            "дважды в поход нельзя"
+        );
+        let id = gs.expeditions[0].id;
+        assert!(gs.claim_expedition(id, now).is_err());
+        let later = now + EXPEDITION_DURATIONS[0].0 + 5;
+        let report = gs.claim_expedition(id, later).unwrap();
+        assert!(report.contains("Поход завершён"));
+        assert_eq!(gs.expeditions.len(), 0);
+    }
+
+    #[test]
+    fn shop_buy_and_sell() {
+        let mut gs = GameState::new("Тестер");
+        let now = now_secs();
+        gs.player.inventory.add_coins(5_000);
+        let coins = gs.player.inventory.coins;
+        let bought = gs.shop_buy(true, 0, now);
+        assert!(bought.is_ok(), "{:?}", bought);
+        assert!(gs.player.inventory.coins < coins);
+        let food = gs.player.inventory.count(Resource::Food);
+        gs.player.inventory.add(Resource::Food, 5);
+        gs.shop_sell(Resource::Food, 5, now).unwrap();
+        assert_eq!(gs.player.inventory.count(Resource::Food), food);
+    }
+
+    #[test]
+    fn shop_rejects_bad_purchase_once_sold_out() {
+        let mut gs = GameState::new("Тестер");
+        let now = now_secs();
+        gs.player.inventory.add_coins(100_000);
+        let stock = gs.shop.hourly[0].stock;
+        for _ in 0..stock {
+            gs.shop_buy(true, 0, now).unwrap();
+        }
+        assert!(gs.shop_buy(true, 0, now).is_err());
+    }
+
+    #[test]
+    fn tick_decays_care_and_logs_sickness() {
+        let mut gs = game_with_pets();
+        let start = gs.last_tick;
+        gs.pets[0].care.satiety = 3.0;
+        gs.pets[0].care.hydration = 3.0;
+        gs.pets[0].care.hygiene = 3.0;
+        let events = gs.tick(start + 6 * 3600);
+        assert!(!events.is_empty());
+        assert!(gs.pets[0].care.satiety < 3.0);
+    }
+
+    #[test]
+    fn evolved_pet_requires_items() {
+        let mut gs = game_with_pets();
+        gs.pets[0].level = 18;
+        gs.pets[0].stage = 4;
+        gs.player.inventory.take(
+            Resource::Crystal,
+            gs.player.inventory.count(Resource::Crystal),
+        );
+        let err = gs.evolve_pet(100).unwrap_err();
+        assert!(err.contains("кристалл"));
+    }
+
+    #[test]
+    fn full_game_smoke_run_does_not_panic() {
+        let mut gs = GameState::new("Смок");
+        let start = gs.last_tick;
+        // вылупляем стартовое яйцо
+        let egg_id = gs.eggs[0].id;
+        gs.hatch_egg(egg_id, start + 600).unwrap();
+        let pet_id = gs.pets[0].id;
+        gs.squad_add(pet_id).unwrap();
+        for step in 0..40u64 {
+            let now = start + step * 120;
+            gs.tick(now);
+            let _ = gs.feed(pet_id);
+            let _ = gs.water(pet_id);
+            let _ = gs.play(pet_id);
+            let _ = gs.train(pet_id);
+            let _ = gs.pat(pet_id);
+            let _ = gs.start_battle(0, false, now);
+            let mut guard = 0;
+            while gs
+                .battle
+                .as_ref()
+                .map(|b| b.finished.is_none())
+                .unwrap_or(false)
+                && guard < 40
+            {
+                let _ = gs.battle_ability(0);
+                guard += 1;
+            }
+            gs.close_battle();
+            let _ = gs.start_expedition(0, 0, vec![pet_id], now);
+            if let Some(e) = gs.expeditions.first() {
+                let id = e.id;
+                let _ = gs.claim_expedition(id, now + 20_000);
+            }
+        }
+        assert!(gs.pets.len() >= 1);
+    }
+}

@@ -1,0 +1,719 @@
+//! Питомец: характеристики, уход, опыт, эволюции и «характер».
+
+use crate::data::abilities::{self, AbilityDef};
+use crate::data::items::TOYS;
+use crate::data::species::{self, Species};
+use crate::element::Element;
+
+pub const MAX_STAGE: u8 = 5;
+pub const MAX_LEVEL: u32 = 40;
+pub const ABILITY_MAX_LEVEL: u8 = 5;
+
+/// Стадии: 1 — яйцо (живёт отдельно), 2 — младенец, 3 — подросток,
+/// 4 — в рассвете сил, 5 — прайм-форма.
+pub fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        1 => "яйцо",
+        2 => "младенец",
+        3 => "подросток",
+        4 => "в рассвете сил",
+        5 => "прайм-форма",
+        _ => "неизвестная стадия",
+    }
+}
+
+pub fn stage_mult(stage: u8) -> f32 {
+    match stage {
+        0 | 1 => 0.0,
+        2 => 0.30,
+        3 => 0.52,
+        4 => 0.76,
+        _ => 1.0,
+    }
+}
+
+/// Сколько опыта нужно, чтобы получить следующий уровень.
+pub fn exp_needed(level: u32) -> u32 {
+    if level >= MAX_LEVEL {
+        return u32::MAX;
+    }
+    20 + level * level * 2 + level * 8
+}
+
+/// Требуемый уровень для перехода на следующую стадию.
+pub fn evolution_level(stage: u8) -> Option<u32> {
+    match stage {
+        2 => Some(4),
+        3 => Some(10),
+        4 => Some(18),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stats {
+    pub hp: i32,
+    pub atk: i32,
+    pub def: i32,
+    pub spd: i32,
+}
+
+impl Stats {
+    pub fn power(&self) -> i32 {
+        self.hp / 4 + self.atk + self.def + self.spd
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Care {
+    pub satiety: f32,
+    pub hydration: f32,
+    pub joy: f32,
+    pub hygiene: f32,
+    pub vigor: f32,
+    pub health: f32,
+}
+
+impl Default for Care {
+    fn default() -> Self {
+        Care {
+            satiety: 75.0,
+            hydration: 75.0,
+            joy: 70.0,
+            hygiene: 80.0,
+            vigor: 85.0,
+            health: 100.0,
+        }
+    }
+}
+
+impl Care {
+    pub fn clamp(&mut self) {
+        self.satiety = self.satiety.clamp(0.0, 100.0);
+        self.hydration = self.hydration.clamp(0.0, 100.0);
+        self.joy = self.joy.clamp(0.0, 100.0);
+        self.hygiene = self.hygiene.clamp(0.0, 100.0);
+        self.vigor = self.vigor.clamp(0.0, 100.0);
+        self.health = self.health.clamp(0.0, 100.0);
+    }
+
+    pub fn average(&self) -> f32 {
+        (self.satiety + self.hydration + self.joy + self.hygiene + self.vigor + self.health) / 6.0
+    }
+
+    /// Самая проблемная потребность (для подсказок интерфейса).
+    pub fn weakest(&self) -> (&'static str, f32) {
+        let list = [
+            ("сытость", self.satiety),
+            ("жажда", self.hydration),
+            ("настроение", self.joy),
+            ("чистота", self.hygiene),
+            ("бодрость", self.vigor),
+            ("здоровье", self.health),
+        ];
+        list.iter().copied().fold(
+            ("", f32::MAX),
+            |acc, cur| if cur.1 < acc.1 { cur } else { acc },
+        )
+    }
+}
+
+/// Что случилось с питомцем за время тика.
+#[derive(Clone, Debug, Default)]
+pub struct CareReport {
+    pub sick_started: bool,
+    pub recovered: bool,
+    pub critical: bool,
+    pub collapsed: bool,
+    pub hate_gained: f32,
+    pub bond_gained: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mood {
+    Happy,
+    Content,
+    Sad,
+    Sick,
+    Asleep,
+    Hateful,
+}
+
+impl Mood {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mood::Happy => "счастлив",
+            Mood::Content => "спокоен",
+            Mood::Sad => "грустит",
+            Mood::Sick => "болеет",
+            Mood::Asleep => "спит",
+            Mood::Hateful => "ненавидит",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AbilityInstance {
+    pub id: &'static str,
+    pub level: u8,
+}
+
+impl AbilityInstance {
+    pub fn def(&self) -> &'static AbilityDef {
+        abilities::ability(self.id).expect("способность из таблицы")
+    }
+
+    /// Множитель силы за уровни способности.
+    pub fn power_mult(&self) -> f32 {
+        1.0 + 0.15 * (self.level.saturating_sub(1)) as f32
+    }
+
+    pub fn upgrade_cost(&self) -> Option<(u32, u32)> {
+        // (эссенция, кристаллы)
+        match self.level {
+            1 => Some((3, 0)),
+            2 => Some((6, 1)),
+            3 => Some((10, 2)),
+            4 => Some((16, 4)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pet {
+    pub id: u64,
+    pub species: usize,
+    /// Имя, которое дал игрок. Пустое — используется видовое.
+    pub nickname: String,
+    pub stage: u8,
+    pub hate: bool,
+    pub shiny: bool,
+    pub level: u32,
+    pub exp: u32,
+    /// IV по hp/atk/def/spd, 0..=10.
+    pub ivs: [u8; 4],
+    pub bond: f32,
+    pub hate_meter: f32,
+    pub care: Care,
+    pub abilities: Vec<AbilityInstance>,
+    /// Надетая реликвия (одна на питомца).
+    pub artifact: Option<&'static str>,
+    pub sick: bool,
+    pub asleep: bool,
+    pub born_at: u64,
+    pub battles_won: u32,
+    pub expeditions_done: u32,
+    pub play_sessions: u32,
+    pub eggs_hatched: u32,
+    pub total_exp: u64,
+}
+
+impl Pet {
+    pub fn new(id: u64, species_idx: usize, ivs: [u8; 4], now: u64) -> Pet {
+        let sp = &species::SPECIES[species_idx];
+        let mut pet = Pet {
+            id,
+            species: species_idx,
+            nickname: String::new(),
+            stage: 2,
+            hate: false,
+            shiny: false,
+            level: 1,
+            exp: 0,
+            ivs,
+            bond: 20.0,
+            hate_meter: 0.0,
+            care: Care::default(),
+            abilities: Vec::new(),
+            artifact: None,
+            sick: false,
+            asleep: false,
+            born_at: now,
+            battles_won: 0,
+            expeditions_done: 0,
+            play_sessions: 0,
+            eggs_hatched: 0,
+            total_exp: 0,
+        };
+        // младенец уже знает первый приём
+        pet.refresh_abilities();
+        debug_assert_eq!(sp.element, pet.element());
+        pet
+    }
+
+    pub fn species(&self) -> &'static Species {
+        &species::SPECIES[self.species]
+    }
+
+    pub fn element(&self) -> Element {
+        self.species().element
+    }
+
+    /// Имя для отображения: кличка, иначе видовое имя стадии.
+    pub fn display_name(&self) -> &str {
+        if self.nickname.is_empty() {
+            self.species().name(self.stage, self.hate)
+        } else {
+            &self.nickname
+        }
+    }
+
+    pub fn species_name(&self) -> &'static str {
+        self.species().name(self.stage, self.hate)
+    }
+
+    pub fn stage_label(&self) -> &'static str {
+        stage_name(self.stage)
+    }
+
+    pub fn stats(&self) -> Stats {
+        let s = self.species();
+        let sm = stage_mult(self.stage);
+        let lm = 1.0 + 0.07 * (self.level.saturating_sub(1)) as f32;
+        let iv = |i: usize| 1.0 + self.ivs[i] as f32 * 0.03;
+        let art = self.artifact.and_then(crate::data::artifact);
+        let bonus = |v: f32| 1.0 + v / 100.0;
+        let (b_hp, b_atk, b_def, b_spd) = match art {
+            Some(a) => (bonus(a.hp), bonus(a.atk), bonus(a.def), bonus(a.spd)),
+            None => (1.0, 1.0, 1.0, 1.0),
+        };
+        Stats {
+            hp: (s.base_hp as f32 * sm * lm * iv(0) * b_hp) as i32 + 12,
+            atk: ((s.base_atk as f32 * sm * lm * iv(1) * b_atk) as i32).max(1),
+            def: (s.base_def as f32 * sm * lm * iv(2) * b_def) as i32,
+            spd: ((s.base_spd as f32 * sm * lm * iv(3) * b_spd) as i32).max(1),
+        }
+    }
+
+    /// Дополнительный шанс критического удара от реликвии (в процентах).
+    pub fn crit_bonus(&self) -> f32 {
+        self.artifact
+            .and_then(crate::data::artifact)
+            .map(|a| a.crit)
+            .unwrap_or(0.0)
+    }
+
+    pub fn power(&self) -> i32 {
+        self.stats().power()
+    }
+
+    pub fn mood(&self) -> Mood {
+        if self.asleep {
+            Mood::Asleep
+        } else if self.sick || self.care.health < 25.0 {
+            Mood::Sick
+        } else if self.hate && self.hate_meter > 60.0 {
+            Mood::Hateful
+        } else if self.care.joy > 65.0 {
+            Mood::Happy
+        } else if self.care.joy < 30.0 {
+            Mood::Sad
+        } else {
+            Mood::Content
+        }
+    }
+
+    /// Средний уровень ухода — используется в расчёте походов и эволюции.
+    pub fn care_quality(&self) -> f32 {
+        (self.care.satiety + self.care.hydration + self.care.hygiene) / 3.0
+    }
+
+    pub fn is_ready_to_evolve(&self) -> bool {
+        match evolution_level(self.stage) {
+            Some(lvl) => self.level >= lvl,
+            None => false,
+        }
+    }
+
+    /// Дополнительная плата за эволюцию: (кристаллы, эссенция).
+    pub fn evolution_cost(&self) -> (u32, u32) {
+        match self.stage {
+            4 => (2, 0),
+            5 => (6, 4),
+            _ => (0, 0),
+        }
+    }
+
+    /// Вероятность, что питомец не послушается и применит другой приём.
+    /// Растёт от уровня ненависти и падает от привязанности.
+    pub fn chaos_chance(&self) -> f32 {
+        if !self.hate {
+            return 0.0;
+        }
+        let base = self.hate_meter * 0.006;
+        let loyalty = self.bond * 0.002;
+        (base - loyalty).clamp(0.05, 0.65)
+    }
+
+    /// Шанс, что ненавидящий питомец просто откажется действовать.
+    pub fn disobey_chance(&self) -> f32 {
+        if !self.hate {
+            return 0.0;
+        }
+        ((self.hate_meter - 60.0).max(0.0) * 0.004).clamp(0.0, 0.30)
+    }
+
+    /// Может ли питомец идти в бой.
+    pub fn can_battle(&self) -> Result<(), &'static str> {
+        if self.stage < 2 {
+            return Err("Питомец ещё слишком мал для боёв");
+        }
+        if self.sick {
+            return Err("Питомец болеет — сначала вылечите");
+        }
+        if self.care.health < 20.0 {
+            return Err("Питомец слишком слаб для боя");
+        }
+        if self.care.vigor < 5.0 {
+            return Err("Питомец вымотан, дайте ему отдохнуть");
+        }
+        if self.asleep {
+            return Err("Питомец спит — разбудите его");
+        }
+        Ok(())
+    }
+
+    pub fn can_expedition(&self) -> Result<(), &'static str> {
+        if self.stage < 2 {
+            return Err("Слишком мал для похода");
+        }
+        if self.sick {
+            return Err("Больной питомец не дойдёт");
+        }
+        if self.care.satiety < 25.0 || self.care.hydration < 25.0 {
+            return Err("Питомец голоден или хочет пить");
+        }
+        if self.care.health < 35.0 {
+            return Err("Слишком плохое самочувствие");
+        }
+        Ok(())
+    }
+
+    /// Добавить опыт с учётом максимального уровня. Возвращает новые уровни.
+    pub fn gain_exp(&mut self, amount: u32) -> Vec<u32> {
+        let mut gained = Vec::new();
+        self.exp = self.exp.saturating_add(amount);
+        self.total_exp = self.total_exp.saturating_add(amount as u64);
+        while self.level < MAX_LEVEL && self.exp >= exp_needed(self.level) {
+            self.exp -= exp_needed(self.level);
+            self.level += 1;
+            gained.push(self.level);
+        }
+        if self.level >= MAX_LEVEL {
+            self.exp = 0;
+        }
+        gained
+    }
+
+    /// Выдать все доступные приёмы. Возвращает названия новых.
+    pub fn refresh_abilities(&mut self) -> Vec<&'static str> {
+        let mut learned = Vec::new();
+        for def in abilities::ABILITIES {
+            if def.element != self.element() {
+                continue;
+            }
+            if def.hate_only != self.hate {
+                continue;
+            }
+            if def.learn_level > self.level || def.stage_req > self.stage {
+                continue;
+            }
+            if self.abilities.iter().any(|a| a.id == def.id) {
+                continue;
+            }
+            self.abilities.push(AbilityInstance {
+                id: def.id,
+                level: 1,
+            });
+            learned.push(def.name);
+        }
+        learned
+    }
+
+    pub fn knows(&self, id: &str) -> bool {
+        self.abilities.iter().any(|a| a.id == id)
+    }
+
+    /// Убрать приёмы, которые больше не доступны (например, при переходе в тёмную ветку).
+    pub fn prune_abilities(&mut self) {
+        let element = self.element();
+        self.abilities.retain(|a| {
+            abilities::ability(a.id)
+                .map(|def| def.element == element && def.hate_only == self.hate)
+                .unwrap_or(false)
+        });
+    }
+
+    /// Суммарный бонус от игрушек (уменьшение падения настроения).
+    pub fn toy_bonus(&self, owned_toys: &[String]) -> f32 {
+        let mut bonus = 0.0;
+        for id in owned_toys {
+            if let Some(toy) = TOYS.iter().find(|t| t.id == id) {
+                bonus += toy.passive;
+            }
+        }
+        bonus.min(0.5)
+    }
+
+    /// Тик ухода. `hours` — сколько реальных часов прошло.
+    pub fn tick_care(&mut self, hours: f32, toy_bonus: f32) -> CareReport {
+        let mut report = CareReport::default();
+        if hours <= 0.0 {
+            return report;
+        }
+        let rest = if self.asleep { 0.55 } else { 1.0 };
+        self.care.satiety -= 7.0 * rest * hours;
+        self.care.hydration -= 9.0 * rest * hours;
+        self.care.joy -= 5.5 * (1.0 - toy_bonus.clamp(0.0, 0.6)) * hours;
+        self.care.hygiene -= 4.0 * hours;
+        self.care.vigor += if self.asleep {
+            14.0 * hours
+        } else {
+            -3.0 * hours
+        };
+
+        let starving = self.care.satiety < 15.0 || self.care.hydration < 15.0;
+        let dirty = self.care.hygiene < 15.0;
+        let exhausted = self.care.vigor < 15.0;
+
+        if starving || dirty || exhausted {
+            self.care.health -= 4.0 * hours;
+            self.hate_meter += 0.8 * hours;
+            report.critical = true;
+        } else if self.sick {
+            self.care.health -= 1.5 * hours;
+        } else {
+            self.care.health += 2.4 * hours;
+        }
+
+        // забота о настроении
+        if self.care.joy < 25.0 {
+            self.hate_meter += 0.35 * hours;
+        } else if self.care.joy > 65.0 && self.care.satiety > 60.0 && self.care.hydration > 60.0 {
+            self.bond += 0.35 * hours;
+            report.bond_gained = 0.35 * hours;
+        }
+
+        if starving {
+            self.hate_meter += 0.5 * hours;
+        }
+
+        // болезнь
+        if !self.sick && self.care.health < 40.0 {
+            self.sick = true;
+            report.sick_started = true;
+            self.hate_meter += 1.0;
+        }
+        if self.sick && self.care.health > 70.0 {
+            self.sick = false;
+            report.recovered = true;
+        }
+        if self.care.health <= 0.0 {
+            report.collapsed = true;
+        }
+
+        // отношения меняются медленно
+        if !report.critical && self.care.health > 70.0 && self.care.joy > 55.0 {
+            self.hate_meter -= 0.4 * hours;
+        }
+
+        self.bond = self.bond.clamp(0.0, 100.0);
+        self.hate_meter = self.hate_meter.clamp(0.0, 100.0);
+        self.care.clamp();
+        report.hate_gained = self.hate_meter;
+        report
+    }
+
+    /// Пересчитать стадию и ветку. Возвращает описание того, что изменилось.
+    pub fn evolve(&mut self) -> Option<String> {
+        if !self.is_ready_to_evolve() {
+            return None;
+        }
+        let old_name = self.species_name().to_string();
+        let old_stage = self.stage;
+        // тёмная ветка возможна со стадии 3
+        let goes_dark =
+            !self.hate && self.stage >= 2 && self.hate_meter >= 55.0 && self.bond <= 45.0;
+        if goes_dark {
+            self.hate = true;
+        }
+        if self.stage < MAX_STAGE {
+            self.stage += 1;
+        }
+        if self.hate {
+            self.prune_abilities();
+        }
+        let learned = self.refresh_abilities();
+        let new_name = self.species_name().to_string();
+        let mut msg = format!(
+            "Эволюция: {} → {} (стадия «{}»)",
+            old_name,
+            new_name,
+            stage_name(self.stage)
+        );
+        if goes_dark {
+            msg.push_str("\n  Путь ненависти открыт: характер и способности изменились!");
+        }
+        if !learned.is_empty() {
+            msg.push_str(&format!("\n  Новые приёмы: {}", learned.join(", ")));
+        }
+        if self.stage == old_stage {
+            msg.push_str("\n  Это уже предельная форма.");
+        }
+        Some(msg)
+    }
+
+    /// Проверка, что питомец не «убежал» от полного запущения.
+    pub fn has_run_away(&self) -> bool {
+        self.care.health <= 0.0 && self.hate_meter >= 90.0
+    }
+
+    /// Строка для списка питомцев.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} [{}] ур.{} {}",
+            self.display_name(),
+            self.element().symbol(),
+            self.level,
+            self.stage_label()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pet_for(element: Element) -> Pet {
+        let idx = species::SPECIES
+            .iter()
+            .position(|s| s.element == element)
+            .unwrap();
+        Pet::new(1, idx, [5, 5, 5, 5], 0)
+    }
+
+    #[test]
+    fn baby_knows_basic_ability() {
+        let p = pet_for(Element::Fire);
+        assert_eq!(p.stage, 2);
+        assert!(p.knows("fire_spark"));
+        assert!(!p.knows("fire_hate"));
+        assert_eq!(p.abilities.len(), 1);
+    }
+
+    #[test]
+    fn levels_unlock_abilities_by_stage() {
+        let mut p = pet_for(Element::Water);
+        p.level = 20;
+        p.stage = 4;
+        p.refresh_abilities();
+        assert!(p.knows("water_orb"));
+        assert!(p.knows("water_tide"));
+        assert!(p.knows("water_tsunami"));
+        assert!(!p.knows("water_ice"), "ульта требует прайм-формы");
+    }
+
+    #[test]
+    fn exp_levels_up_and_caps() {
+        let mut p = pet_for(Element::Air);
+        let gained = p.gain_exp(500);
+        assert!(!gained.is_empty());
+        assert_eq!(p.level, gained.last().copied().unwrap());
+        p.gain_exp(u32::MAX);
+        assert_eq!(p.level, MAX_LEVEL);
+        assert_eq!(p.exp, 0);
+    }
+
+    #[test]
+    fn stats_grow_with_stage_level_and_ivs() {
+        let mut weak = pet_for(Element::Earth);
+        weak.ivs = [0; 4];
+        let before = weak.stats();
+        weak.level = 20;
+        weak.stage = 4;
+        let after = weak.stats();
+        assert!(after.hp > before.hp && after.atk > before.atk);
+        assert!(after.power() > before.power());
+    }
+
+    #[test]
+    fn evolution_needs_level() {
+        let mut p = pet_for(Element::Metal);
+        assert!(!p.is_ready_to_evolve());
+        p.level = evolution_level(2).unwrap();
+        assert!(p.is_ready_to_evolve());
+        p.level = 10;
+        p.evolve();
+        assert_eq!(p.stage, 3);
+        assert!(p.knows("metal_plate"));
+    }
+
+    #[test]
+    fn hate_path_switches_names_and_abilities() {
+        let mut p = pet_for(Element::Light);
+        p.level = 10;
+        p.hate_meter = 80.0;
+        p.bond = 5.0;
+        p.evolve();
+        assert!(p.hate, "должен был уйти в тёмную ветку");
+        assert!(p.knows("light_hate"));
+        assert!(!p.abilities.iter().any(|a| a.id == "light_ray"));
+        assert!(p.chaos_chance() > 0.0);
+        assert_eq!(p.display_name(), "Меркнущий");
+    }
+
+    #[test]
+    fn neglect_makes_pet_sick_and_collapses() {
+        let mut p = pet_for(Element::Toxic);
+        p.care.satiety = 5.0;
+        p.care.hydration = 5.0;
+        p.care.hygiene = 5.0;
+        let mut collapsed = false;
+        for _ in 0..200 {
+            let r = p.tick_care(1.0, 0.0);
+            collapsed |= r.collapsed;
+        }
+        assert!(collapsed);
+        assert!(p.sick);
+        assert!(p.hate_meter > 50.0);
+        assert!(p.has_run_away());
+    }
+
+    #[test]
+    fn good_care_builds_bond() {
+        let mut p = pet_for(Element::Love);
+        p.care = Care {
+            satiety: 95.0,
+            hydration: 95.0,
+            joy: 95.0,
+            hygiene: 95.0,
+            vigor: 95.0,
+            health: 95.0,
+        };
+        for _ in 0..10 {
+            p.tick_care(1.0, 0.2);
+            p.care.joy = 95.0;
+            p.care.satiety = 95.0;
+            p.care.hydration = 95.0;
+            p.care.hygiene = 95.0;
+        }
+        assert!(p.bond > 20.0);
+        assert!(p.mood() == Mood::Happy);
+    }
+
+    #[test]
+    fn ability_upgrade_costs_are_rising() {
+        let inst = AbilityInstance {
+            id: "fire_spark",
+            level: 1,
+        };
+        let (a, _) = inst.upgrade_cost().unwrap();
+        let inst5 = AbilityInstance {
+            id: "fire_spark",
+            level: 5,
+        };
+        assert!(inst5.upgrade_cost().is_none());
+        assert!(a > 0);
+    }
+}

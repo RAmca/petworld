@@ -1,0 +1,19 @@
+//! PetWorld — тамагочи-RPG в терминале.
+//!
+//! Библиотечная часть вынесена отдельно, чтобы игровую логику можно было
+//! тестировать и прогонять автоматически без интерактивного терминала.
+
+pub mod battle;
+pub mod data;
+pub mod egg;
+pub mod element;
+pub mod expedition;
+pub mod game;
+pub mod inventory;
+pub mod pet;
+pub mod rng;
+pub mod save;
+pub mod shop;
+pub mod sim;
+pub mod time;
+pub mod ui;

@@ -1,0 +1,362 @@
+//! Интеграционные тесты: игра проходит полный цикл без интерфейса.
+
+use petworld::data::items::{Potion, Resource, EXPEDITION_DURATIONS};
+use petworld::element::Element;
+use petworld::game::{GameState, MAX_EGGS};
+use petworld::pet::{stage_name, Pet};
+use petworld::save::{from_save, to_save};
+use petworld::ui::app::App;
+use petworld::ui::art;
+use petworld::ui::fmt;
+use petworld::ui::Screen;
+
+fn fresh_game() -> GameState {
+    let mut gs = GameState::new("Интеграция");
+    gs.eggs.clear();
+    gs
+}
+
+fn add_pet(gs: &mut GameState, element: Element, level: u32, stage: u8) -> u64 {
+    let idx = petworld::data::SPECIES
+        .iter()
+        .position(|s| s.element == element)
+        .unwrap();
+    let id = gs.new_id();
+    let mut pet = Pet::new(id, idx, [6, 6, 6, 6], gs.last_tick);
+    pet.level = level;
+    pet.stage = stage;
+    pet.refresh_abilities();
+    gs.pets.push(pet);
+    id
+}
+
+#[test]
+fn egg_to_battle_to_expedition_to_save() {
+    let mut gs = GameState::new("Полный цикл");
+    let now = gs.eggs[0].ready_at + 5;
+    let egg_id = gs.eggs[0].id;
+
+    // яйцо вылупляется
+    gs.hatch_egg(egg_id, now).unwrap();
+    assert_eq!(gs.pets.len(), 1);
+    let pet_id = gs.pets[0].id;
+
+    // отряд
+    gs.squad_add(pet_id).unwrap();
+    assert_eq!(gs.squad_ids(), vec![pet_id]);
+
+    // качаем до эволюции
+    for _ in 0..8 {
+        gs.player.inventory.add(Resource::Food, 2);
+        gs.player.inventory.add(Resource::Water, 2);
+        gs.player.inventory.add_coins(30);
+        gs.train(pet_id).unwrap();
+    }
+    assert!(gs.pets[0].level >= 4, "должен докачаться до эволюции");
+    gs.evolve_pet(pet_id).unwrap();
+    assert_eq!(gs.pets[0].stage, 3);
+
+    // бой
+    gs.pets[0].care.vigor = 80.0;
+    gs.pets[0].care.health = 90.0;
+    let now2 = now + 10;
+    gs.start_battle(0, false, now2).unwrap();
+    let mut guard = 0;
+    while gs
+        .battle
+        .as_ref()
+        .map(|b| b.finished.is_none())
+        .unwrap_or(false)
+        && guard < 100
+    {
+        gs.battle_ability(0).unwrap();
+        guard += 1;
+    }
+    assert!(gs.battle.as_ref().unwrap().finished.is_some());
+    assert!(gs.battle_rewards_applied);
+    gs.close_battle();
+
+    // поход
+    gs.player.inventory.add(Resource::Food, 5);
+    gs.player.inventory.add(Resource::Water, 5);
+    gs.pets[0].care.satiety = 80.0;
+    gs.pets[0].care.hydration = 80.0;
+    let now3 = now2 + 10;
+    gs.start_expedition(0, 0, vec![pet_id], now3).unwrap();
+    let exp_id = gs.expeditions[0].id;
+    let later = now3 + EXPEDITION_DURATIONS[0].0;
+    let report = gs.claim_expedition(exp_id, later).unwrap();
+    assert!(report.contains("Поход завершён"));
+
+    // сохранение и загрузка
+    let text = to_save(&gs);
+    let back = from_save(&text).unwrap();
+    assert_eq!(back.pets.len(), gs.pets.len());
+    assert_eq!(back.pets[0].stage, 3);
+    assert_eq!(back.pets[0].level, gs.pets[0].level);
+    assert_eq!(back.squad_ids(), gs.squad_ids());
+}
+
+#[test]
+fn hate_path_changes_everything() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Light, 10, 2);
+    {
+        let pet = gs.pet_mut(id).unwrap();
+        pet.hate_meter = 70.0;
+        pet.bond = 10.0;
+        pet.care.joy = 15.0;
+    }
+    let msg = gs.evolve_pet(id).unwrap();
+    assert!(msg.contains("Путь ненависти"), "сообщение: {}", msg);
+    let pet = gs.pet(id).unwrap();
+    assert!(pet.hate);
+    assert!(pet.knows("light_hate"));
+    assert!(pet.chaos_chance() > 0.0);
+    assert!(pet.disobey_chance() >= 0.0);
+    // имя из тёмной ветки
+    assert_eq!(pet.display_name(), "Меркнущий");
+}
+
+#[test]
+fn neglect_leads_to_sickness_and_bond_loss() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Toxic, 8, 3);
+    {
+        let pet = gs.pet_mut(id).unwrap();
+        pet.care.satiety = 5.0;
+        pet.care.hydration = 5.0;
+        pet.care.hygiene = 5.0;
+        pet.bond = 60.0;
+    }
+    let start = gs.last_tick;
+    for h in 0..26 {
+        gs.tick(start + (h + 1) * 3600);
+    }
+    let pet = gs.pet(id).unwrap();
+    assert!(pet.sick, "питомец должен заболеть");
+    assert!(pet.hate_meter > 10.0);
+    assert!(pet.care.health < 50.0);
+}
+
+#[test]
+fn offline_progress_is_capped_but_expeditions_complete() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Earth, 10, 3);
+    gs.pets[0].care.satiety = 100.0;
+    gs.pets[0].care.hydration = 100.0;
+    gs.pets[0].care.joy = 100.0;
+    let start = gs.last_tick;
+    gs.start_expedition(1, 0, vec![id], start).unwrap();
+    // сутки оффлайна
+    let events = gs.tick(start + 24 * 3600);
+    assert!(!events.is_empty());
+    let pet = gs.pet(id).unwrap();
+    assert!(pet.care.satiety >= 0.0 && pet.care.satiety < 100.0);
+    // поход завершился по времени, его можно забрать
+    let exp_id = gs.expeditions[0].id;
+    assert!(gs.claim_expedition(exp_id, start + 24 * 3600).is_ok());
+}
+
+#[test]
+fn shop_is_stable_across_save_and_load() {
+    let mut gs = fresh_game();
+    let now = petworld::time::now_secs();
+    gs.shop.ensure_fresh(now);
+    let before: Vec<String> = gs.shop.hourly.iter().map(|o| o.name.clone()).collect();
+    let back = from_save(&to_save(&gs)).unwrap();
+    let after: Vec<String> = back.shop.hourly.iter().map(|o| o.name.clone()).collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn gacha_fills_incubator_and_hatches() {
+    let mut gs = fresh_game();
+    let now = gs.last_tick;
+    gs.player.inventory.add_coins(10_000);
+    for _ in 0..3 {
+        gs.buy_gacha(now).unwrap();
+    }
+    assert_eq!(gs.eggs.len(), 3);
+    assert_eq!(gs.player.gacha.pulls, 3);
+    let egg = gs.eggs[0].clone();
+    let id = egg.id;
+    gs.hatch_egg(id, now + 4 * 3600).unwrap();
+    assert_eq!(gs.pets.len(), 1);
+    assert_eq!(gs.pets[0].species, egg.species);
+}
+
+#[test]
+fn incubator_capacity_is_enforced() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add_coins(100_000);
+    for _ in 0..MAX_EGGS {
+        gs.buy_gacha(gs.last_tick).unwrap();
+    }
+    assert!(gs.buy_gacha(gs.last_tick).is_err());
+}
+
+#[test]
+fn abilities_can_be_upgraded_with_resources() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Fire, 5, 2);
+    gs.player.inventory.add(Resource::Essence, 50);
+    gs.player.inventory.add(Resource::Crystal, 50);
+    let before = gs.pet(id).unwrap().abilities[0].level;
+    gs.upgrade_ability(id, 0).unwrap();
+    assert_eq!(gs.pet(id).unwrap().abilities[0].level, before + 1);
+    for _ in 0..10 {
+        let _ = gs.upgrade_ability(id, 0);
+    }
+    assert_eq!(gs.pet(id).unwrap().abilities[0].level, 5);
+}
+
+#[test]
+fn ui_renders_all_screens_without_panic() {
+    fmt::set_color(false);
+    let mut gs = fresh_game();
+    let fire = add_pet(&mut gs, Element::Fire, 12, 3);
+    let water = add_pet(&mut gs, Element::Water, 20, 4);
+    let _dark = add_pet(&mut gs, Element::Dark, 24, 4);
+    gs.squads[0].members = vec![fire, water];
+    gs.player.inventory.add(Resource::Crystal, 4);
+    gs.player.inventory.add(Resource::Essence, 6);
+    gs.player.inventory.add_toy("ball");
+    gs.player.inventory.add_potion(Potion::Medkit, 2);
+    let laid = gs.last_tick;
+    let egg_id = gs.new_id();
+    gs.eggs.push(petworld::egg::Egg {
+        id: egg_id,
+        rarity: petworld::data::Rarity::Rare,
+        species: 1,
+        ivs: [3, 3, 3, 3],
+        shiny: true,
+        laid_at: laid,
+        ready_at: laid + 600,
+    });
+    gs.start_expedition(0, 0, vec![fire], gs.last_tick).unwrap();
+    gs.shop.ensure_fresh(gs.last_tick);
+
+    let screens = vec![
+        Screen::Main,
+        Screen::Pets,
+        Screen::PetDetail(fire),
+        Screen::Squad,
+        Screen::Zones,
+        Screen::Expeditions,
+        Screen::Shop,
+        Screen::Incubator,
+        Screen::Storage,
+        Screen::Help,
+    ];
+    let mut app = App::new(gs.clone(), "test.save".into());
+    app.autosave = false;
+    app.clear_screen = false;
+    let width = fmt::width();
+    for screen in screens {
+        app.screen = screen;
+        let rendered = app.render();
+        for line in rendered.lines() {
+            assert!(
+                fmt::visible_len(line) <= width,
+                "строка длиннее экрана ({} > {}): {:?}",
+                fmt::visible_len(line),
+                width,
+                line
+            );
+        }
+    }
+    // экран боя тоже должен рисоваться
+    gs.start_battle(0, false, gs.last_tick).unwrap();
+    app.gs = gs;
+    app.screen = Screen::Battle;
+    let rendered = app.render();
+    assert!(rendered.contains("Ваш ход"));
+    fmt::set_color(true);
+}
+
+#[test]
+fn every_stage_art_renders() {
+    for element in Element::ALL {
+        let idx = petworld::data::SPECIES
+            .iter()
+            .position(|s| s.element == element)
+            .unwrap();
+        for stage in 2..=5 {
+            let mut pet = Pet::new(1, idx, [0; 4], 0);
+            pet.stage = stage;
+            let art = art::sprite(&pet);
+            assert!(
+                !art.is_empty(),
+                "нет арта для {} стадии {}",
+                element.name(),
+                stage_name(stage)
+            );
+        }
+    }
+}
+
+#[test]
+fn artifacts_boost_stats_and_are_unique() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Metal, 12, 3);
+    let before = gs.pet(id).unwrap().stats();
+    assert!(
+        gs.equip_artifact(id, "fang").is_err(),
+        "нельзя надеть не найденную реликвию"
+    );
+    gs.player.inventory.add_artifact("fang");
+    gs.equip_artifact(id, "fang").unwrap();
+    let after = gs.pet(id).unwrap().stats();
+    assert!(after.atk > before.atk);
+    assert!(after.spd > before.spd);
+    assert!(gs.pet(id).unwrap().crit_bonus() >= 0.0);
+
+    // ту же реликвию нельзя надеть на второго питомца
+    let second = add_pet(&mut gs, Element::Fire, 12, 3);
+    assert!(gs.equip_artifact(second, "fang").is_err());
+    // снимаем — и теперь можно
+    gs.unequip_artifact(id).unwrap();
+    gs.equip_artifact(second, "fang").unwrap();
+}
+
+#[test]
+fn artifact_survives_save_load() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Light, 15, 3);
+    gs.player.inventory.add_artifact("light_tear");
+    gs.equip_artifact(id, "light_tear").unwrap();
+    let back = from_save(&to_save(&gs)).unwrap();
+    assert!(back.player.inventory.has_artifact("light_tear"));
+    assert_eq!(back.pets[0].artifact, Some("light_tear"));
+    assert!(back.pets[0].stats().hp > 0);
+}
+
+#[test]
+fn rare_expeditions_can_find_artifacts() {
+    let mut gs = fresh_game();
+    let mut found = 0;
+    for i in 0..200u64 {
+        let id = gs.new_id();
+        let mut pet = Pet::new(id, 0, [5, 5, 5, 5], gs.last_tick);
+        pet.level = 20;
+        pet.stage = 4;
+        pet.refresh_abilities();
+        gs.pets.push(pet);
+        let now = gs.last_tick + i * 10;
+        gs.start_expedition(5, 2, vec![id], now).unwrap();
+        let exp_id = gs.expeditions.last().unwrap().id;
+        let report = gs.claim_expedition(exp_id, now + 4 * 3600 + 1).unwrap();
+        if report.contains("реликвия") {
+            found += 1;
+        }
+        gs.pets.retain(|p| p.id != id);
+        gs.squad_remove(id).ok();
+    }
+    assert!(found > 0, "реликвии должны иногда находиться в руинах");
+    assert!(
+        found < 150,
+        "реликвии не должны падать слишком часто: {}",
+        found
+    );
+}

@@ -1,0 +1,25 @@
+[package]
+name = "petworld"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+authors = ["PetWorld contributors"]
+description = "Тамагочи-RPG в терминале: гача с яйцами, отряды, походы, бои и эволюции"
+license = "MIT"
+readme = "README.md"
+keywords = ["game", "terminal", "tamagotchi", "rpg", "cli"]
+categories = ["games"]
+
+[[bin]]
+name = "petworld"
+path = "src/main.rs"
+
+[dependencies]
+# Намеренно нет внешних зависимостей: игра собирается офлайн и на любом Rust >= 1.70.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

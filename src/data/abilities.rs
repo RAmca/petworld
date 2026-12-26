@@ -1,0 +1,845 @@
+//! Боевые способности.
+//!
+//! У каждой стихии своя пятёрка приёмов: базовый (с 1 уровня), тактический
+//! (с 10), мощный (с 20) и ультимативный (с 34, только в прайм-форме).
+//! Плюс отдельный приём «ненависти», который открывается в тёмной ветке эволюции.
+
+use crate::element::Element;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Effect {
+    /// Обычный урон.
+    Damage { power: i32 },
+    /// Несколько быстрых ударов.
+    Multi { power: i32, hits: u8 },
+    /// Урон и лечение себе на часть нанесённого.
+    Drain { power: i32 },
+    /// Лечение себя (или активного союзника).
+    Heal { power: i32 },
+    /// Лечение всей группы.
+    HealAll { power: i32 },
+    /// Усиление атаки на время.
+    BuffAtk { pct: i32, turns: u8 },
+    /// Усиление защиты на время.
+    BuffDef { pct: i32, turns: u8 },
+    /// Ослабление защиты врага.
+    DebuffDef { pct: i32, turns: u8 },
+    /// Ослабление атаки врага.
+    DebuffAtk { pct: i32, turns: u8 },
+    /// Яд: урон в конце хода.
+    Poison { power: i32, turns: u8 },
+    /// Шанс оглушения (в процентах).
+    Stun { chance: f32 },
+    /// Восстановление энергии.
+    Energy { amount: i32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AbilityDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub element: Element,
+    pub learn_level: u32,
+    pub stage_req: u8,
+    pub hate_only: bool,
+    pub cost: i32,
+    pub acc: f32,
+    pub effects: &'static [Effect],
+    pub desc: &'static str,
+}
+
+// --- конструкторы эффектов, чтобы таблица ниже читалась как справочник ---
+const fn dmg(power: i32) -> Effect {
+    Effect::Damage { power }
+}
+const fn multi(power: i32, hits: u8) -> Effect {
+    Effect::Multi { power, hits }
+}
+const fn drain(power: i32) -> Effect {
+    Effect::Drain { power }
+}
+const fn heal(power: i32) -> Effect {
+    Effect::Heal { power }
+}
+const fn heal_all(power: i32) -> Effect {
+    Effect::HealAll { power }
+}
+const fn batk(pct: i32, turns: u8) -> Effect {
+    Effect::BuffAtk { pct, turns }
+}
+const fn bdef(pct: i32, turns: u8) -> Effect {
+    Effect::BuffDef { pct, turns }
+}
+const fn ddef(pct: i32, turns: u8) -> Effect {
+    Effect::DebuffDef { pct, turns }
+}
+const fn datk(pct: i32, turns: u8) -> Effect {
+    Effect::DebuffAtk { pct, turns }
+}
+const fn poison(power: i32, turns: u8) -> Effect {
+    Effect::Poison { power, turns }
+}
+const fn stun(chance: f32) -> Effect {
+    Effect::Stun { chance }
+}
+const fn energy(amount: i32) -> Effect {
+    Effect::Energy { amount }
+}
+
+macro_rules! ability {
+    ($id:literal, $name:literal, $el:ident, $lvl:literal, $stage:literal, $cost:literal, $acc:expr,
+     [$($eff:expr),* $(,)?], $desc:literal) => {
+        AbilityDef {
+            id: $id,
+            name: $name,
+            element: Element::$el,
+            learn_level: $lvl,
+            stage_req: $stage,
+            hate_only: false,
+            cost: $cost,
+            acc: $acc,
+            effects: &[$($eff),*],
+            desc: $desc,
+        }
+    };
+}
+
+macro_rules! hate_ability {
+    ($id:literal, $name:literal, $el:ident, $cost:literal, $acc:expr,
+     [$($eff:expr),* $(,)?], $desc:literal) => {
+        AbilityDef {
+            id: $id,
+            name: $name,
+            element: Element::$el,
+            learn_level: 0,
+            stage_req: 2,
+            hate_only: true,
+            cost: $cost,
+            acc: $acc,
+            effects: &[$($eff),*],
+            desc: $desc,
+        }
+    };
+}
+
+pub static ABILITIES: &[AbilityDef] = &[
+    // ---------------- ОГОНЬ ----------------
+    ability!(
+        "fire_spark",
+        "Искорка",
+        Fire,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(50)],
+        "Классический подпал."
+    ),
+    ability!(
+        "fire_ash",
+        "Пепельный след",
+        Fire,
+        10,
+        3,
+        10,
+        0.95,
+        [dmg(35), ddef(20, 3)],
+        "Жжёт не только шкуру, но и броню."
+    ),
+    ability!(
+        "fire_wave",
+        "Огненный вал",
+        Fire,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(95), poison(8, 2)],
+        "Стена пламени, от которой не убежать."
+    ),
+    ability!(
+        "fire_inferno",
+        "Инферно",
+        Fire,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(128), poison(10, 3)],
+        "Прайм-форма выжигает само поле боя."
+    ),
+    hate_ability!(
+        "fire_hate",
+        "Пламя Ненависти",
+        Fire,
+        8,
+        0.92,
+        [dmg(112), poison(10, 2)],
+        "Огонь, которым двигает злоба, а не любовь."
+    ),
+    // ---------------- ВОДА ----------------
+    ability!(
+        "water_orb",
+        "Водяной шар",
+        Water,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(48)],
+        "Просто, мокро, надёжно."
+    ),
+    ability!(
+        "water_tide",
+        "Прилив сил",
+        Water,
+        10,
+        3,
+        12,
+        1.00,
+        [heal(30), energy(10)],
+        "Вода возвращает силы."
+    ),
+    ability!(
+        "water_tsunami",
+        "Цунами",
+        Water,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(92), datk(20, 2)],
+        "Смывает всё, включая уверенность врага."
+    ),
+    ability!(
+        "water_ice",
+        "Ледяные оковы",
+        Water,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(105), stun(40.0)],
+        "Замораживает противника по самую макушку."
+    ),
+    hate_ability!(
+        "water_hate",
+        "Затопление",
+        Water,
+        8,
+        0.92,
+        [dmg(108), datk(25, 2)],
+        "Тёмная вода не прощает."
+    ),
+    // ---------------- ВОЗДУХ ----------------
+    ability!(
+        "air_gust",
+        "Порыв",
+        Air,
+        1,
+        2,
+        0,
+        0.99,
+        [dmg(46)],
+        "Быстрый, как сквозняк."
+    ),
+    ability!(
+        "air_whirl",
+        "Вихрь",
+        Air,
+        10,
+        3,
+        10,
+        0.97,
+        [multi(28, 3)],
+        "Три удара на одном дыхании."
+    ),
+    ability!(
+        "air_tornado",
+        "Смерч",
+        Air,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(90), batk(20, 2)],
+        "Поднимает в воздух и его, и боевой дух."
+    ),
+    ability!(
+        "air_rift",
+        "Небесный разлом",
+        Air,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(112), stun(25.0)],
+        "Небо на мгновение рвётся пополам."
+    ),
+    hate_ability!(
+        "air_hate",
+        "Смрадный вихрь",
+        Air,
+        8,
+        0.92,
+        [dmg(105), poison(12, 2)],
+        "Ветер приносит только гниль."
+    ),
+    // ---------------- ЗЕМЛЯ ----------------
+    ability!(
+        "earth_fist",
+        "Каменный кулак",
+        Earth,
+        1,
+        2,
+        0,
+        0.97,
+        [dmg(52)],
+        "Медленно, зато больно."
+    ),
+    ability!(
+        "earth_wall",
+        "Твердыня",
+        Earth,
+        10,
+        3,
+        12,
+        1.00,
+        [bdef(40, 3)],
+        "Земля встаёт на защиту."
+    ),
+    ability!(
+        "earth_collapse",
+        "Обвал",
+        Earth,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(94), ddef(25, 2)],
+        "Проблема падает сверху."
+    ),
+    ability!(
+        "earth_quake",
+        "Землетрясение",
+        Earth,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(100), bdef(25, 2)],
+        "Дрожит всё — кроме прайм-формы."
+    ),
+    hate_ability!(
+        "earth_hate",
+        "Могильник",
+        Earth,
+        8,
+        0.92,
+        [dmg(110), ddef(30, 2)],
+        "Земля помнит, кого забрала."
+    ),
+    // ---------------- ЭЛЕКТРИЧЕСТВО ----------------
+    ability!(
+        "elec_bolt",
+        "Разряд",
+        Electric,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(49)],
+        "Коротко и ёмко."
+    ),
+    ability!(
+        "elec_static",
+        "Статика",
+        Electric,
+        10,
+        3,
+        10,
+        0.96,
+        [dmg(30), stun(35.0)],
+        "Волосы дыбом у обоих."
+    ),
+    ability!(
+        "elec_lightning",
+        "Молния",
+        Electric,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(96), stun(20.0)],
+        "С неба в противника."
+    ),
+    ability!(
+        "elec_storm",
+        "Гроза",
+        Electric,
+        34,
+        5,
+        42,
+        0.90,
+        [multi(46, 3), stun(15.0)],
+        "Три удара, три вспышки."
+    ),
+    hate_ability!(
+        "elec_hate",
+        "Короткое замыкание",
+        Electric,
+        8,
+        0.92,
+        [dmg(104), stun(30.0)],
+        "Собственная ярость бьёт током."
+    ),
+    // ---------------- СВЕТ ----------------
+    ability!(
+        "light_ray",
+        "Луч",
+        Light,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(48)],
+        "Чистый и прямой."
+    ),
+    ability!(
+        "light_mend",
+        "Исцеляющий свет",
+        Light,
+        10,
+        3,
+        14,
+        1.00,
+        [heal(28), heal_all(8)],
+        "Свет достаётся всем."
+    ),
+    ability!(
+        "light_spear",
+        "Святое копьё",
+        Light,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(94)],
+        "Пробивает тьму насквозь."
+    ),
+    ability!(
+        "light_flash",
+        "Солнечная вспышка",
+        Light,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(106), datk(30, 2)],
+        "Ослепляет даже прайм-форму."
+    ),
+    hate_ability!(
+        "light_hate",
+        "Выжженный свет",
+        Light,
+        8,
+        0.92,
+        [dmg(108), ddef(25, 2)],
+        "Свет, от которого хочется спрятаться."
+    ),
+    // ---------------- ТЬМА ----------------
+    ability!(
+        "dark_claw",
+        "Теневой коготь",
+        Dark,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(51)],
+        "Боль приходит из ниоткуда."
+    ),
+    ability!(
+        "dark_curse",
+        "Проклятие",
+        Dark,
+        10,
+        3,
+        10,
+        0.95,
+        [ddef(30, 3), datk(10, 2)],
+        "Тьма снимает защиту."
+    ),
+    ability!(
+        "dark_drain",
+        "Бездна",
+        Dark,
+        20,
+        4,
+        25,
+        0.95,
+        [drain(70)],
+        "Забирает жизнь и отдаёт её хозяину."
+    ),
+    ability!(
+        "dark_bite",
+        "Укус тьмы",
+        Dark,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(108), poison(9, 2)],
+        "Страх — тоже яд."
+    ),
+    hate_ability!(
+        "dark_hate",
+        "Бездна Отчаяния",
+        Dark,
+        8,
+        0.92,
+        [drain(95)],
+        "Ненависть питается врагом."
+    ),
+    // ---------------- ЛЮБОВЬ ----------------
+    ability!(
+        "love_pulse",
+        "Сердечный импульс",
+        Love,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(47)],
+        "Бьёт прямо в сердце."
+    ),
+    ability!(
+        "love_cheer",
+        "Ободрение",
+        Love,
+        10,
+        3,
+        12,
+        1.00,
+        [batk(35, 3), heal(10)],
+        "Тёплые слова работают лучше кулаков."
+    ),
+    ability!(
+        "love_empire",
+        "Империя любви",
+        Love,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(88), heal(18)],
+        "Дарит и забирает одновременно."
+    ),
+    ability!(
+        "love_kiss",
+        "Поцелуй",
+        Love,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(100), datk(35, 3)],
+        "После такого сложно собраться."
+    ),
+    hate_ability!(
+        "love_hate",
+        "Одержимость",
+        Love,
+        8,
+        0.92,
+        [dmg(104), datk(30, 2)],
+        "Любовь, доведённая до предела."
+    ),
+    // ---------------- ПСИХОЛОГИЯ ----------------
+    ability!(
+        "psy_hit",
+        "Мысленный удар",
+        Psychic,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(50)],
+        "Больно даже без касания."
+    ),
+    ability!(
+        "psy_suggest",
+        "Внушение",
+        Psychic,
+        10,
+        3,
+        12,
+        0.90,
+        [stun(50.0), datk(15, 2)],
+        "Внушает, что воевать не стоит."
+    ),
+    ability!(
+        "psy_storm",
+        "Пси-шторм",
+        Psychic,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(92), poison(10, 2)],
+        "Мысли превращаются в туман."
+    ),
+    ability!(
+        "psy_nightmare",
+        "Кошмар",
+        Psychic,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(98), poison(16, 3)],
+        "Сон, из которого не выбраться."
+    ),
+    hate_ability!(
+        "psy_hate",
+        "Расщепление разума",
+        Psychic,
+        8,
+        0.92,
+        [dmg(106), stun(25.0)],
+        "Злоба, отшлифованная до мысли."
+    ),
+    // ---------------- МЕТАЛЛ ----------------
+    ability!(
+        "metal_bolt",
+        "Шестерня",
+        Metal,
+        1,
+        2,
+        0,
+        0.97,
+        [dmg(53)],
+        "Тяжело, предсказуемо, эффективно."
+    ),
+    ability!(
+        "metal_plate",
+        "Броня",
+        Metal,
+        10,
+        3,
+        12,
+        1.00,
+        [bdef(45, 3)],
+        "Слой за слоем."
+    ),
+    ability!(
+        "metal_hammer",
+        "Кузнечный молот",
+        Metal,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(98), ddef(15, 2)],
+        "Вбивает защиту в пол."
+    ),
+    ability!(
+        "metal_drill",
+        "Сверло",
+        Metal,
+        34,
+        5,
+        42,
+        0.90,
+        [multi(58, 2), ddef(20, 2)],
+        "Пробивает всё, включая планы врага."
+    ),
+    hate_ability!(
+        "metal_hate",
+        "Ржавые тиски",
+        Metal,
+        8,
+        0.92,
+        [dmg(108), poison(12, 2)],
+        "Ржавчина — это металл, который ненавидит."
+    ),
+    // ---------------- ТОКСИЧНОСТЬ ----------------
+    ability!(
+        "toxic_spit",
+        "Плевок",
+        Toxic,
+        1,
+        2,
+        0,
+        0.97,
+        [dmg(44), poison(6, 2)],
+        "Мелко, но противно."
+    ),
+    ability!(
+        "toxic_venom",
+        "Яд",
+        Toxic,
+        10,
+        3,
+        10,
+        0.95,
+        [poison(18, 4), dmg(20)],
+        "Терпеть долго не выйдет."
+    ),
+    ability!(
+        "toxic_acid",
+        "Кислота",
+        Toxic,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(86), ddef(28, 3)],
+        "Растворяет броню и уверенность."
+    ),
+    ability!(
+        "toxic_plague",
+        "Эпидемия",
+        Toxic,
+        34,
+        5,
+        42,
+        0.90,
+        [dmg(88), poison(20, 4)],
+        "Одна капля — и всё поле отравлено."
+    ),
+    hate_ability!(
+        "toxic_hate",
+        "Чумная слизь",
+        Toxic,
+        8,
+        0.92,
+        [dmg(96), poison(20, 3)],
+        "Токсичность в чистом виде."
+    ),
+    // ---------------- ПРИРОДНОСТЬ ----------------
+    ability!(
+        "nature_branch",
+        "Ветка",
+        Nature,
+        1,
+        2,
+        0,
+        0.98,
+        [dmg(50)],
+        "Живая ветка — живой удар."
+    ),
+    ability!(
+        "nature_bloom",
+        "Цветение",
+        Nature,
+        10,
+        3,
+        12,
+        1.00,
+        [heal(26), bdef(25, 3)],
+        "Расцветает и защищает."
+    ),
+    ability!(
+        "nature_whip",
+        "Шипастый хлыст",
+        Nature,
+        20,
+        4,
+        25,
+        0.95,
+        [dmg(94), poison(8, 2)],
+        "Колючки остаются в ране."
+    ),
+    ability!(
+        "nature_life",
+        "Жизненная сила",
+        Nature,
+        34,
+        5,
+        42,
+        0.90,
+        [drain(85), bdef(20, 2)],
+        "Берёт жизнь и тут же пускает её в рост."
+    ),
+    hate_ability!(
+        "nature_hate",
+        "Терновый венец",
+        Nature,
+        8,
+        0.92,
+        [drain(92), poison(10, 2)],
+        "Лес, который перестал быть домом."
+    ),
+];
+
+/// Найти описание способности по id.
+pub fn ability(id: &str) -> Option<&'static AbilityDef> {
+    ABILITIES.iter().find(|a| a.id == id)
+}
+
+/// Индекс способности в таблице (используется для быстрых ссылок).
+pub fn ability_index(id: &str) -> Option<usize> {
+    ABILITIES.iter().position(|a| a.id == id)
+}
+
+/// Все обычные способности стихии.
+pub fn species_abilities(element: Element) -> Vec<&'static AbilityDef> {
+    ABILITIES
+        .iter()
+        .filter(|a| a.element == element && !a.hate_only)
+        .collect()
+}
+
+/// Приём ненависти для стихии.
+pub fn hate_ability_for(element: Element) -> Option<&'static AbilityDef> {
+    ABILITIES
+        .iter()
+        .find(|a| a.element == element && a.hate_only)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ids_unique_and_resolvable() {
+        let mut seen = HashSet::new();
+        for a in ABILITIES {
+            assert!(seen.insert(a.id), "дубликат id: {}", a.id);
+            assert!(ability_index(a.id).is_some());
+            assert_eq!(ability(a.id).unwrap().name, a.name);
+        }
+    }
+
+    #[test]
+    fn every_element_has_full_kit() {
+        for e in Element::ALL {
+            let normal = species_abilities(e);
+            assert_eq!(
+                normal.len(),
+                4,
+                "у {} должно быть 4 обычных приёма",
+                e.name()
+            );
+            let levels: Vec<u32> = normal.iter().map(|a| a.learn_level).collect();
+            assert!(levels.contains(&1) && levels.contains(&34));
+            assert!(
+                hate_ability_for(e).is_some(),
+                "нет приёма ненависти для {}",
+                e.name()
+            );
+        }
+    }
+
+    #[test]
+    fn abilities_have_effects() {
+        for a in ABILITIES {
+            assert!(!a.effects.is_empty(), "{} без эффектов", a.id);
+            assert!(a.cost >= 0 && a.cost <= 100);
+            assert!(a.acc > 0.0 && a.acc <= 1.0);
+            assert_eq!(a.element, ABILITIES[ability_index(a.id).unwrap()].element);
+        }
+    }
+}
