@@ -187,27 +187,32 @@ impl Shop {
         let mut rng = Rng::new(hash64(bucket ^ DAY_SALT));
         let mut pool: Vec<Offer> = Vec::new();
 
-        // яйца: редко, но появляются
-        let egg_rarity = roll_shop_egg(&mut rng);
-        pool.push(Offer {
-            id: "egg_daily".to_string(),
-            kind: OfferKind::Egg(egg_rarity),
-            name: egg_rarity.egg_name().to_string(),
-            desc: format!("Яйцо {}, довольно редкая находка.", egg_rarity.name()),
-            price: jitter(&mut rng, egg_price(egg_rarity)),
-            stock: 1,
-            max_stock: 1,
-        });
+        // яйцо: не каждый день и не каждому, зато настоящее событие
+        if rng.chance(30.0) {
+            let egg_rarity = roll_shop_egg(&mut rng);
+            pool.push(Offer {
+                id: "egg_daily".to_string(),
+                kind: OfferKind::Egg(egg_rarity),
+                name: egg_rarity.egg_name().to_string(),
+                desc: format!(
+                    "Яйцо: внутри может оказаться кто угодно. Градация — {}.",
+                    egg_rarity.name()
+                ),
+                price: jitter(&mut rng, egg_price(egg_rarity)),
+                stock: 1,
+                max_stock: 1,
+            });
+        }
 
-        // гача-яйцо
+        // гача-яйцо: дорого и по одному
         pool.push(Offer {
             id: "gacha_daily".to_string(),
             kind: OfferKind::Gacha,
             name: "Гача-яйцо".to_string(),
-            desc: "Слепое яйцо с гарантией редкого через 10 круток.".to_string(),
+            desc: "Слепое яйцо: каждые 5 круток — редкое, каждые 25 — древнее.".to_string(),
             price: jitter(&mut rng, crate::data::items::GACHA_PRICE),
-            stock: 2,
-            max_stock: 2,
+            stock: 1,
+            max_stock: 1,
         });
 
         // кристаллы и эссенция
@@ -380,7 +385,8 @@ fn bonus_summary(art: &crate::data::items::Artifact) -> String {
 }
 
 fn roll_shop_egg(rng: &mut Rng) -> Rarity {
-    let weights = [55u32, 30, 12, 3];
+    // в магазине в основном обычные и редкие яйца
+    let weights = [62u32, 28, 8, 2];
     Rarity::ALL[rng.weighted_index(&weights)]
 }
 

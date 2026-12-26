@@ -25,6 +25,7 @@ PetWorld — тамагочи-RPG в терминале.
   --new           начать новую игру (старое сохранение уйдёт в .bak)
   --no-color      отключить ANSI-цвета
   --no-clear      не очищать экран между командами
+  --classic       обычный построчный ввод (без мыши и мгновенных клавиш)
   --demo          напечатать примеры экранов и выйти
   --self-test [N] прогнать N шагов автотеста (по умолчанию 300)
   -h, --help      эта справка
@@ -52,6 +53,7 @@ fn run() -> Result<(), String> {
     let mut self_test: Option<u64> = None;
     let mut no_color = false;
     let mut no_clear = false;
+    let mut classic = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -80,6 +82,7 @@ fn run() -> Result<(), String> {
             }
             "--no-color" | "--plain" => no_color = true,
             "--no-clear" => no_clear = true,
+            "--classic" | "--no-mouse" => classic = true,
             other => {
                 return Err(format!(
                     "неизвестный аргумент «{}». Попробуйте --help",
@@ -133,7 +136,8 @@ fn run() -> Result<(), String> {
 
     let mut app = App::new(gs, save_path.clone());
     app.clear_screen = !no_clear;
-    app.run().map_err(|e| format!("терминал: {}", e))?;
+    let result = if classic { app.run() } else { app.run_tui() };
+    result.map_err(|e| format!("терминал: {}", e))?;
     Ok(())
 }
 
@@ -222,8 +226,23 @@ fn demo_state() -> GameState {
     let umbra = add_pet(&mut gs, Element::Dark, 4, 19, true, "Пожиратель");
     let moss = add_pet(&mut gs, Element::Nature, 3, 12, false, "Дубравик");
     let spark = add_pet(&mut gs, Element::Electric, 2, 5, false, "Искрун");
-    let _ = moss;
-    let _ = spark;
+    // легендарная Аврора: на пороге выбора светлой ветки
+    let aurora_id = {
+        let idx = petworld::data::species_index("light_sun").unwrap();
+        let id = gs.new_id();
+        let mut pet = Pet::new(id, idx, [9, 8, 8, 7], now);
+        pet.stage = 4;
+        pet.level = 20;
+        pet.bond = 88.0;
+        pet.nickname = "Аврора".to_string();
+        pet.care.satiety = 85.0;
+        pet.care.hydration = 80.0;
+        pet.care.joy = 90.0;
+        pet.refresh_abilities();
+        gs.pets.push(pet);
+        id
+    };
+    let _ = (moss, spark, aurora_id);
 
     gs.squads.push(Squad {
         name: "Основной".to_string(),
@@ -256,9 +275,9 @@ fn demo_state() -> GameState {
     gs.player.inventory.add_toy("music");
     gs.player.inventory.add_toy("plush");
 
-    let egg1 = gs.new_id();
+    let egg_a = gs.new_id();
     gs.eggs.push(Egg {
-        id: egg1,
+        id: egg_a,
         rarity: Rarity::Rare,
         species: 4,
         ivs: [6, 5, 7, 4],
@@ -266,9 +285,9 @@ fn demo_state() -> GameState {
         laid_at: now - 1800,
         ready_at: now + 600,
     });
-    let egg1 = gs.new_id();
+    let egg_b = gs.new_id();
     gs.eggs.push(Egg {
-        id: egg1,
+        id: egg_b,
         rarity: Rarity::Epic,
         species: 8,
         ivs: [8, 8, 6, 9],
@@ -294,6 +313,12 @@ fn demo_state() -> GameState {
     gs.stats.expeditions = 23;
     gs.stats.coins_earned = 8_400;
     gs.stats.bosses_beaten = vec![0, 1, 2];
+    gs.stats.rare_bosses_beaten = vec![0];
+    gs.event = Some(petworld::events::WorldEvent {
+        kind: 0,
+        started: now - 600,
+        ends: now + 900,
+    });
 
     gs.shop.ensure_fresh(now);
     gs.log.clear();
@@ -302,7 +327,7 @@ fn demo_state() -> GameState {
         "Пожиратель вне себя от ярости и применяет Укус тьмы!",
         "Дубравику доступна эволюция!",
         "Аврора, Длань Света повержен!",
-        "Найдено яйцо: Кристальное яйцо!",
+        "Найдено яйцо: Древнее яйцо!",
     ] {
         gs.log.push(line.to_string());
     }
@@ -332,7 +357,11 @@ fn print_demo() -> Result<(), String> {
 }
 
 fn battle_frame(gs: &mut GameState) -> Option<String> {
-    let _ = gs.start_battle(2, false, petworld::time::now_secs());
+    let _ = gs.start_battle(
+        2,
+        petworld::battle::BattleKind::Mobs,
+        petworld::time::now_secs(),
+    );
     let _ = gs.battle_ability(0);
     let mut app = App::new(gs.clone(), PathBuf::from("demo.save"));
     app.autosave = false;

@@ -104,6 +104,83 @@ pub fn sprite_for(element: Element, stage: u8, mood: Mood, hate: bool, shiny: bo
         .collect()
 }
 
+/// Неокрашенный арт (для зума и анимаций).
+pub fn plain_sprite(pet: &Pet) -> Vec<String> {
+    let (eye, mouth) = face(pet.mood());
+    template(pet.stage)
+        .iter()
+        .map(|line| line.replace('@', eye).replace('%', mouth))
+        .collect()
+}
+
+/// Арт с двойным увеличением: каждый символ превращается в «пиксель» 2×2.
+pub fn zoom_sprite(pet: &Pet) -> Vec<String> {
+    let color = color_for(pet);
+    let mut out = Vec::new();
+    for line in plain_sprite(pet) {
+        let mut doubled = String::new();
+        for ch in line.chars() {
+            doubled.push(ch);
+            doubled.push(ch);
+        }
+        let row = c(&doubled, color);
+        out.push(row.clone());
+        out.push(row);
+    }
+    out
+}
+
+/// Арт с «дыханием»: питомец моргает раз в несколько кадров.
+pub fn animated_sprite(pet: &Pet, frame: u64) -> Vec<String> {
+    let blinking = frame % 14 == 7 && pet.mood() != Mood::Asleep;
+    let color = color_for(pet);
+    let (eye, mouth) = face(pet.mood());
+    let eye_char = if blinking { "-" } else { eye };
+    template(pet.stage)
+        .iter()
+        .map(|line| {
+            let replaced = line.replace('@', eye_char).replace('%', mouth);
+            c(replaced, color)
+        })
+        .collect()
+}
+
+/// Блок арта с миганием, выровненный по центру.
+pub fn animated_block(pet: &Pet, width: usize, frame: u64) -> Vec<String> {
+    let lines = animated_sprite(pet, frame);
+    let art_width = lines
+        .iter()
+        .map(|l| crate::ui::fmt::visible_len(l))
+        .max()
+        .unwrap_or(0);
+    let canvas = width.max(art_width);
+    let mut out: Vec<String> = lines
+        .iter()
+        .map(|l| crate::ui::fmt::center(&crate::ui::fmt::pad_right(l, art_width), canvas))
+        .collect();
+    out.push(String::new());
+    out.push(crate::ui::fmt::center(&caption(pet), canvas));
+    out
+}
+
+/// Блок увеличенного арта.
+pub fn zoom_block(pet: &Pet, width: usize) -> Vec<String> {
+    let lines = zoom_sprite(pet);
+    let art_width = lines
+        .iter()
+        .map(|l| crate::ui::fmt::visible_len(l))
+        .max()
+        .unwrap_or(0);
+    let canvas = width.max(art_width);
+    let mut out: Vec<String> = lines
+        .iter()
+        .map(|l| crate::ui::fmt::center(&crate::ui::fmt::pad_right(l, art_width), canvas))
+        .collect();
+    out.push(String::new());
+    out.push(crate::ui::fmt::center(&caption(pet), canvas));
+    out
+}
+
 pub fn egg_sprite(ready: bool) -> Vec<String> {
     let lines: &[&str] = if ready {
         &[

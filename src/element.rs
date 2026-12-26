@@ -1,7 +1,7 @@
-//! Двенадцать стихий и то, как они бьют друг друга.
+//! Пятнадцать стихий и то, как они бьют друг друга.
 //!
-//! Матрица намеренно неполная и «циклическая»: у каждой стихии есть две сильные
-//! цели, а урон бывает обычным (×1.0), усиленным (×1.5) и ослабленным (×0.7).
+//! Матрица намеренно неполная и «циклическая»: у каждой стихии есть несколько
+//! сильных целей, а урон бывает обычным (×1.0), усиленным (×1.5) и ослабленным (×0.7).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Element {
@@ -17,10 +17,15 @@ pub enum Element {
     Metal,
     Toxic,
     Nature,
+    Sound,
+    Blood,
+    Ice,
 }
 
 impl Element {
-    pub const ALL: [Element; 12] = [
+    /// Порядок важен: первые двенадцать — «старые» стихии, чтобы не ломать
+    /// сохранения и индексы предыдущих версий.
+    pub const ALL: [Element; 15] = [
         Element::Fire,
         Element::Water,
         Element::Air,
@@ -33,6 +38,9 @@ impl Element {
         Element::Metal,
         Element::Toxic,
         Element::Nature,
+        Element::Sound,
+        Element::Blood,
+        Element::Ice,
     ];
 
     pub fn idx(self) -> usize {
@@ -62,6 +70,9 @@ impl Element {
             Element::Metal => "metal",
             Element::Toxic => "toxic",
             Element::Nature => "nature",
+            Element::Sound => "sound",
+            Element::Blood => "blood",
+            Element::Ice => "ice",
         }
     }
 
@@ -79,6 +90,9 @@ impl Element {
             Element::Metal => "Металл",
             Element::Toxic => "Токсичность",
             Element::Nature => "Природность",
+            Element::Sound => "Звук",
+            Element::Blood => "Кровь",
+            Element::Ice => "Лёд",
         }
     }
 
@@ -97,6 +111,9 @@ impl Element {
             Element::Metal => "МЕТ",
             Element::Toxic => "ТОК",
             Element::Nature => "ПРИ",
+            Element::Sound => "ЗВК",
+            Element::Blood => "КРВ",
+            Element::Ice => "ЛДД",
         }
     }
 
@@ -115,6 +132,9 @@ impl Element {
             Element::Metal => "\x1b[38;5;250m",
             Element::Toxic => "\x1b[38;5;118m",
             Element::Nature => "\x1b[38;5;77m",
+            Element::Sound => "\x1b[38;5;183m",
+            Element::Blood => "\x1b[38;5;160m",
+            Element::Ice => "\x1b[38;5;117m",
         }
     }
 
@@ -122,22 +142,25 @@ impl Element {
     pub fn strong_against(self) -> &'static [Element] {
         use Element::*;
         match self {
-            Fire => &[Nature, Metal],
+            Fire => &[Nature, Metal, Ice],
             Water => &[Fire, Earth],
             Air => &[Earth, Toxic],
-            Earth => &[Electric, Metal],
+            Earth => &[Electric, Metal, Sound],
             Electric => &[Water, Air],
-            Light => &[Dark, Toxic],
+            Light => &[Dark, Toxic, Blood],
             Dark => &[Psychic, Love],
             Love => &[Toxic, Metal],
             Psychic => &[Love, Earth],
             Metal => &[Air, Nature],
-            Toxic => &[Nature, Water],
+            Toxic => &[Nature, Water, Blood, Electric],
             Nature => &[Water, Earth],
+            Sound => &[Psychic, Metal, Ice],
+            Blood => &[Love, Nature],
+            Ice => &[Water, Nature, Air],
         }
     }
 
-    /// Стихии, которые эту бьют сильнее (обратная сторона `strong_against`).
+    /// Стихии, которые бьют эту сильнее (обратная сторона `strong_against`).
     pub fn weak_to(self) -> Vec<Element> {
         Element::ALL
             .iter()
@@ -172,6 +195,9 @@ impl Element {
             Element::Metal => "⚙",
             Element::Toxic => "☣",
             Element::Nature => "❧",
+            Element::Sound => "♪",
+            Element::Blood => "♦",
+            Element::Ice => "❄",
         }
     }
 }
@@ -195,6 +221,7 @@ mod tests {
                 assert_ne!(a.symbol(), b.symbol());
             }
         }
+        assert_eq!(Element::ALL.len(), 15);
     }
 
     #[test]
@@ -225,6 +252,23 @@ mod tests {
                 a.name()
             );
         }
+    }
+
+    #[test]
+    fn every_new_element_fits_the_matrix() {
+        for e in [Element::Sound, Element::Blood, Element::Ice] {
+            assert!(!e.weak_to().is_empty(), "у {} нет слабостей", e.name());
+            assert!(!e.strong_against().is_empty());
+        }
+        // лёд бьёт воду и природу, но плавится от огня
+        assert_eq!(Element::Ice.effectiveness(Element::Water), 1.5);
+        assert_eq!(Element::Fire.effectiveness(Element::Ice), 1.5);
+        // звук ломает металл, но глохнет от земли
+        assert_eq!(Element::Sound.effectiveness(Element::Metal), 1.5);
+        assert_eq!(Element::Earth.effectiveness(Element::Sound), 1.5);
+        // кровь сильна против любви, но свет её очищает
+        assert_eq!(Element::Blood.effectiveness(Element::Love), 1.5);
+        assert_eq!(Element::Light.effectiveness(Element::Blood), 1.5);
     }
 
     #[test]

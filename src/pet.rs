@@ -6,7 +6,7 @@ use crate::data::species::{self, Species};
 use crate::element::Element;
 
 pub const MAX_STAGE: u8 = 5;
-pub const MAX_LEVEL: u32 = 40;
+pub const MAX_LEVEL: u32 = 60;
 pub const ABILITY_MAX_LEVEL: u8 = 5;
 
 /// Стадии: 1 — яйцо (живёт отдельно), 2 — младенец, 3 — подросток,
@@ -189,6 +189,8 @@ pub struct Pet {
     pub stage: u8,
     pub hate: bool,
     pub shiny: bool,
+    /// Стихия прайм-формы: выбирается на светлой ветке у легендарных видов.
+    pub variant: Option<Element>,
     pub level: u32,
     pub exp: u32,
     /// IV по hp/atk/def/spd, 0..=10.
@@ -219,6 +221,7 @@ impl Pet {
             stage: 2,
             hate: false,
             shiny: false,
+            variant: None,
             level: 1,
             exp: 0,
             ivs,
@@ -247,6 +250,11 @@ impl Pet {
     }
 
     pub fn element(&self) -> Element {
+        self.variant.unwrap_or_else(|| self.species().element)
+    }
+
+    /// Базовая стихия вида (до светлой ветки).
+    pub fn base_element(&self) -> Element {
         self.species().element
     }
 
@@ -279,10 +287,10 @@ impl Pet {
             None => (1.0, 1.0, 1.0, 1.0),
         };
         Stats {
-            hp: (s.base_hp as f32 * sm * lm * iv(0) * b_hp) as i32 + 12,
-            atk: ((s.base_atk as f32 * sm * lm * iv(1) * b_atk) as i32).max(1),
-            def: (s.base_def as f32 * sm * lm * iv(2) * b_def) as i32,
-            spd: ((s.base_spd as f32 * sm * lm * iv(3) * b_spd) as i32).max(1),
+            hp: (s.base_hp() as f32 * sm * lm * iv(0) * b_hp) as i32 + 12,
+            atk: ((s.base_atk() as f32 * sm * lm * iv(1) * b_atk) as i32).max(1),
+            def: (s.base_def() as f32 * sm * lm * iv(2) * b_def) as i32,
+            spd: ((s.base_spd() as f32 * sm * lm * iv(3) * b_spd) as i32).max(1),
         }
     }
 
@@ -526,32 +534,75 @@ impl Pet {
     }
 
     /// Пересчитать стадию и ветку. Возвращает описание того, что изменилось.
-    pub fn evolve(&mut self) -> Option<String> {
+    /// Нужно ли выбрать светлую ветку при следующей эволюции.
+    pub fn needs_branch_choice(&self) -> bool {
+        self.stage == 4
+            && self.level >= evolution_level(4).unwrap_or(99)
+            && !self.hate
+            && self.variant.is_none()
+            && self.hate_meter < 55.0
+            && self.species().has_branches()
+    }
+
+    /// Доступные стихии прайм-формы: родная и светлые ветки.
+    pub fn branch_options(&self) -> Vec<Element> {
+        let sp = self.species();
+        let mut out = vec![sp.element];
+        for b in sp.branches {
+            if !out.contains(b) {
+                out.push(*b);
+            }
+        }
+        out
+    }
+
+    /// Пересчитать стадию и ветку. Возвращает описание того, что изменилось.
+    /// `branch` — выбранная стихия прайм-формы (только для легендарных).
+    pub fn evolve_with(&mut self, branch: Option<Element>) -> Option<String> {
         if !self.is_ready_to_evolve() {
             return None;
         }
+        if self.needs_branch_choice() {
+            let options = self.branch_options();
+            match branch {
+                Some(el) if options.contains(&el) => {
+                    self.variant = Some(el);
+                }
+                _ => return None,
+            }
+        } else if branch.is_some() && !self.species().has_branches() {
+            return None;
+        }
         let old_name = self.species_name().to_string();
+        let old_element = self.element();
         let old_stage = self.stage;
         // тёмная ветка возможна со стадии 3
         let goes_dark =
             !self.hate && self.stage >= 2 && self.hate_meter >= 55.0 && self.bond <= 45.0;
         if goes_dark {
             self.hate = true;
+            self.variant = None;
         }
         if self.stage < MAX_STAGE {
             self.stage += 1;
         }
-        if self.hate {
-            self.prune_abilities();
-        }
+        self.prune_abilities();
         let learned = self.refresh_abilities();
         let new_name = self.species_name().to_string();
+        let new_element = self.element();
         let mut msg = format!(
             "Эволюция: {} → {} (стадия «{}»)",
             old_name,
             new_name,
             stage_name(self.stage)
         );
+        if new_element != old_element {
+            msg.push_str(&format!(
+                "\n  Стихия меняется: {} → {}!",
+                old_element.name(),
+                new_element.name()
+            ));
+        }
         if goes_dark {
             msg.push_str("\n  Путь ненависти открыт: характер и способности изменились!");
         }
@@ -562,6 +613,11 @@ impl Pet {
             msg.push_str("\n  Это уже предельная форма.");
         }
         Some(msg)
+    }
+
+    /// Обычная эволюция (без выбора ветки).
+    pub fn evolve(&mut self) -> Option<String> {
+        self.evolve_with(None)
     }
 
     /// Проверка, что питомец не «убежал» от полного запущения.

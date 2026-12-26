@@ -7,6 +7,7 @@ pub mod battle;
 pub mod data;
 pub mod egg;
 pub mod element;
+pub mod events;
 pub mod expedition;
 pub mod game;
 pub mod inventory;

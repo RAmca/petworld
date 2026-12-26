@@ -6,12 +6,17 @@
 
 use std::collections::HashSet;
 
-use crate::battle::{Battle, Outcome};
+use crate::battle::{Battle, BattleKind, Outcome};
 use crate::data::items::{
     egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE,
 };
 use crate::data::species::Rarity;
+use crate::data::ZONES;
 use crate::egg::{Egg, Gacha};
+use crate::element::Element;
+use crate::events::{
+    EventBonus, WorldEvent, EVENTS, EVENT_CHANCE, EVENT_ROLL_MAX_SECS, EVENT_ROLL_MIN_SECS,
+};
 use crate::expedition::Expedition;
 use crate::inventory::Inventory;
 use crate::pet::{evolution_level, exp_needed, Pet, MAX_LEVEL, MAX_STAGE};
@@ -19,13 +24,17 @@ use crate::rng::Rng;
 use crate::shop::{OfferKind, Shop};
 use crate::time::now_secs;
 
-pub const MAX_PETS: usize = 12;
-pub const MAX_EGGS: usize = 6;
+pub const MAX_PETS: usize = 24;
+pub const MAX_EGGS: usize = 3;
 pub const SQUAD_MAX: usize = 3;
 pub const MAX_SQUADS: usize = 5;
 pub const LOG_LINES: usize = 60;
 /// Сколько часов оффлайна отыгрывается по уходу (походы и яйца идут без ограничений).
 pub const OFFLINE_CAP_HOURS: f32 = 12.0;
+/// Перерыв между скрещиваниями в алтаре.
+pub const BREED_COOLDOWN: u64 = 3 * crate::time::HOUR;
+/// Перерыв между ритуалами стихии.
+pub const RITUAL_COOLDOWN: u64 = 90 * crate::time::MINUTE;
 
 #[derive(Clone, Debug)]
 pub struct Squad {
@@ -42,6 +51,7 @@ pub struct Stats {
     pub expeditions: u32,
     pub coins_earned: u64,
     pub bosses_beaten: Vec<usize>,
+    pub rare_bosses_beaten: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +78,12 @@ pub struct GameState {
     pub log: Vec<String>,
     pub stats: Stats,
     pub rng: Rng,
+    /// Текущее мировое событие.
+    pub event: Option<WorldEvent>,
+    pub next_event_roll: u64,
+    pub last_event_kind: Option<usize>,
+    pub breeding_ready_at: u64,
+    pub ritual_ready_at: u64,
     /// Итог последнего оффлайн-периода, показывается на главном экране.
     pub offline_report: Vec<String>,
 }
@@ -98,13 +114,18 @@ impl GameState {
             log: Vec::new(),
             stats: Stats::default(),
             rng: Rng::from_time(),
+            event: None,
+            next_event_roll: now + 4 * crate::time::MINUTE,
+            last_event_kind: None,
+            breeding_ready_at: 0,
+            ritual_ready_at: 0,
             offline_report: Vec::new(),
         };
         // стартовое яйцо вылупляется почти сразу — чтобы не ждать 15 минут
         let starter_id = gs.new_id();
-        let mut starter = Egg::new(starter_id, Rarity::Common, &mut gs.rng, now);
-        starter.ready_at = now + 45;
-        starter.rarity = Rarity::Common;
+        let mut starter = Egg::new(starter_id, Rarity::Common, &mut gs.rng, now, &[], 1.0);
+        // первое яйцо высиживается почти сразу, чтобы игрок не ждал полчаса
+        starter.ready_at = now + 60;
         gs.eggs.push(starter);
         gs.player.inventory.add_potion(Potion::Incubator, 1);
         gs.shop.ensure_fresh(now);
@@ -257,6 +278,39 @@ impl GameState {
         if self.shop.ensure_fresh(now) {
             events.push("Витрины магазина обновились.".to_string());
         }
+
+        // мировые события
+        if let Some(ev) = self.event {
+            if !ev.is_active(now) {
+                events.push(format!("Событие «{}» закончилось.", ev.def().name));
+                self.event = None;
+                self.next_event_roll = now
+                    + self
+                        .rng
+                        .range(EVENT_ROLL_MIN_SECS as i64 / 2, EVENT_ROLL_MIN_SECS as i64)
+                        as u64;
+            }
+        }
+        if self.event.is_none() && now >= self.next_event_roll {
+            if self.rng.chance(EVENT_CHANCE) {
+                let mut kind = self.rng.pick_index(EVENTS.len());
+                if let Some(last) = self.last_event_kind {
+                    if kind == last && EVENTS.len() > 1 {
+                        kind = (kind + 1 + self.rng.pick_index(EVENTS.len() - 1)) % EVENTS.len();
+                    }
+                }
+                let ev = WorldEvent::new(kind, now, &mut self.rng);
+                events.push(format!("Событие «{}»: {}.", ev.def().name, ev.def().desc));
+                self.last_event_kind = Some(kind);
+                self.event = Some(ev);
+            }
+            self.next_event_roll = now
+                + self
+                    .rng
+                    .range(EVENT_ROLL_MIN_SECS as i64, EVENT_ROLL_MAX_SECS as i64)
+                    as u64;
+        }
+
         for line in &events {
             self.log(line.clone());
         }
@@ -497,8 +551,30 @@ impl GameState {
         }
     }
 
+    /// Нужно ли выбрать светлую ветку перед эволюцией.
+    pub fn evolution_needs_choice(&self, pet_id: u64) -> bool {
+        self.pet(pet_id)
+            .map(|p| p.needs_branch_choice())
+            .unwrap_or(false)
+    }
+
+    /// Варианты стихий для светлой ветки.
+    pub fn branch_options(&self, pet_id: u64) -> Vec<Element> {
+        self.pet(pet_id)
+            .map(|p| p.branch_options())
+            .unwrap_or_default()
+    }
+
     pub fn evolve_pet(&mut self, pet_id: u64) -> Result<String, String> {
-        let (need_cry, need_ess) = {
+        self.evolve_pet_with(pet_id, None)
+    }
+
+    pub fn evolve_pet_with(
+        &mut self,
+        pet_id: u64,
+        branch: Option<Element>,
+    ) -> Result<String, String> {
+        let (need_cry, need_ess, needs_choice) = {
             let pet = self.pet(pet_id).ok_or("Питомец не найден")?;
             if pet.stage >= crate::pet::MAX_STAGE {
                 return Err("Это уже предельная форма.".into());
@@ -510,8 +586,15 @@ impl GameState {
                     lvl, pet.level
                 ));
             }
-            pet.evolution_cost()
+            (
+                pet.evolution_cost().0,
+                pet.evolution_cost().1,
+                pet.needs_branch_choice(),
+            )
         };
+        if needs_choice && branch.is_none() {
+            return Err("Выберите стихию прайм-формы на светлой ветке.".into());
+        }
         if self.player.inventory.count(Resource::Crystal) < need_cry
             || self.player.inventory.count(Resource::Essence) < need_ess
         {
@@ -524,7 +607,9 @@ impl GameState {
         self.player.inventory.take(Resource::Essence, need_ess);
         let (msg, name, stage_now, next_level) = {
             let pet = self.pet_mut(pet_id).unwrap();
-            let msg = pet.evolve().ok_or("Эволюция невозможна")?;
+            let msg = pet
+                .evolve_with(branch)
+                .ok_or("Эволюция невозможна: неверная ветка")?;
             let name = pet.display_name().to_string();
             let stage_now = pet.stage;
             (msg, name, stage_now, evolution_level(stage_now))
@@ -539,6 +624,154 @@ impl GameState {
                 next_lvl
             ));
         }
+        Ok(msg)
+    }
+
+    // ------------------------------------------------------------- алтарь ---
+
+    /// Скрестить двух питомцев: получится яйцо, вид будет тяготеть к стихиям
+    /// родителей. Это ещё один — редкий и осознанный — путь к новым видам.
+    pub fn breed(&mut self, a: u64, b: u64, now: u64) -> Result<String, String> {
+        if a == b {
+            return Err("Нужны два разных питомца.".into());
+        }
+        if now < self.breeding_ready_at {
+            return Err(format!(
+                "Алтарь ещё остывает: {}.",
+                crate::time::fmt_len(self.breeding_ready_at - now)
+            ));
+        }
+        let (first, second) = {
+            let pa = self.pet(a).ok_or("Первый питомец не найден")?;
+            let pb = self.pet(b).ok_or("Второй питомец не найден")?;
+            (pa.clone(), pb.clone())
+        };
+        for p in [&first, &second] {
+            if p.stage < 4 {
+                return Err(format!(
+                    "{} слишком юн для алтаря (нужна стадия «в рассвете сил»).",
+                    p.display_name()
+                ));
+            }
+            if p.sick || p.asleep {
+                return Err(format!(
+                    "{} сейчас не в форме для ритуала.",
+                    p.display_name()
+                ));
+            }
+            if p.care.average() < 50.0 {
+                return Err(format!(
+                    "{} слишком уставший(ая) для ритуала.",
+                    p.display_name()
+                ));
+            }
+        }
+        let away = self.pets_on_expedition();
+        if away.contains(&a) || away.contains(&b) {
+            return Err("Питомец в походе — верните его сначала.".into());
+        }
+        if self.eggs.len() >= MAX_EGGS {
+            return Err(format!(
+                "Инкубатор полон ({} яйца). Освободите место.",
+                MAX_EGGS
+            ));
+        }
+        let cry = 8u32;
+        let ess = 5u32;
+        if self.player.inventory.count(Resource::Crystal) < cry
+            || self.player.inventory.count(Resource::Essence) < ess
+        {
+            return Err(format!(
+                "Для ритуала нужно {} кристаллов и {} эссенции.",
+                cry, ess
+            ));
+        }
+        self.player.inventory.take(Resource::Crystal, cry);
+        self.player.inventory.take(Resource::Essence, ess);
+
+        // градация яйца — по лучшему из родителей, с шансом на повышение
+        let mut grade = first.species().rarity.max(second.species().rarity);
+        if self.rng.chance(25.0) {
+            grade = match grade {
+                Rarity::Common => Rarity::Rare,
+                Rarity::Rare => Rarity::Epic,
+                Rarity::Epic => Rarity::Epic,
+                Rarity::Legendary => Rarity::Legendary,
+            };
+        }
+        let favored = [first.element(), second.element()];
+        let id = self.new_id();
+        let egg = Egg::new(id, grade, &mut self.rng, now, &favored, 5.0);
+        let title = egg.title().to_string();
+        self.eggs.push(egg);
+        self.breeding_ready_at = now + BREED_COOLDOWN;
+        for id in [a, b] {
+            if let Some(pet) = self.pet_mut(id) {
+                pet.care.vigor = (pet.care.vigor - 12.0).max(0.0);
+                pet.bond = (pet.bond + 3.0).min(100.0);
+                pet.care.clamp();
+            }
+        }
+        let msg = format!(
+            "Алтарь принял подношение: {} и {}. Получено {}.",
+            first.display_name(),
+            second.display_name(),
+            title
+        );
+        self.log(msg.clone());
+        Ok(msg)
+    }
+
+    /// Ритуал стихии: вызвать событие нужной стихии на 25 минут.
+    pub fn summon_event(&mut self, element: Element, now: u64) -> Result<String, String> {
+        if let Some(ev) = self.event {
+            if ev.is_active(now) {
+                return Err(format!(
+                    "Уже идёт событие «{}». Дождитесь конца.",
+                    ev.def().name
+                ));
+            }
+        }
+        if now < self.ritual_ready_at {
+            return Err(format!(
+                "Алтарь остывает: {}.",
+                crate::time::fmt_len(self.ritual_ready_at - now)
+            ));
+        }
+        let cry = 6u32;
+        let ess = 4u32;
+        let coins = 300u64;
+        if self.player.inventory.count(Resource::Crystal) < cry
+            || self.player.inventory.count(Resource::Essence) < ess
+            || self.player.inventory.coins < coins
+        {
+            return Err(format!(
+                "Для ритуала нужно {} кристаллов, {} эссенции и {} монет.",
+                cry, ess, coins
+            ));
+        }
+        let Some(kind) = EVENTS.iter().position(|ev| ev.elements.contains(&element)) else {
+            return Err("Для этой стихии нет ритуала.".into());
+        };
+        self.player.inventory.take(Resource::Crystal, cry);
+        self.player.inventory.take(Resource::Essence, ess);
+        self.player.inventory.spend_coins(coins);
+        let ev = WorldEvent {
+            kind,
+            started: now,
+            ends: now + 25 * crate::time::MINUTE,
+        };
+        let name = ev.def().name;
+        self.last_event_kind = Some(kind);
+        self.event = Some(ev);
+        self.ritual_ready_at = now + RITUAL_COOLDOWN;
+        self.next_event_roll = now + crate::time::HOUR;
+        let msg = format!(
+            "Ритуал стихии «{}»: событие «{}» на 25 минут!",
+            element.name(),
+            name
+        );
+        self.log(msg.clone());
         Ok(msg)
     }
 
@@ -679,15 +912,12 @@ impl GameState {
         if !self.player.inventory.spend_coins(GACHA_PRICE) {
             return Err(format!("Нужно {} монет.", GACHA_PRICE));
         }
-        let rarity = self.player.gacha.roll(&mut self.rng);
+        let grade = self.player.gacha.roll_grade(&mut self.rng);
         let id = self.new_id();
-        let egg = Egg::new(id, rarity, &mut self.rng, now);
+        let bonus = self.event_bonus();
+        let egg = Egg::new(id, grade, &mut self.rng, now, bonus.elements, bonus.bias());
         self.eggs.push(egg);
-        let msg = format!(
-            "Гача-яйцо: выпало {} ({}). Поглядим, кто там…",
-            rarity.egg_name(),
-            rarity.name()
-        );
+        let msg = format!("Гача: выпало {}. Поглядим, кто там…", grade.egg_name());
         self.log(msg.clone());
         Ok(msg)
     }
@@ -752,18 +982,20 @@ impl GameState {
             }
             OfferKind::Egg(rarity) => {
                 let id = self.new_id();
-                let egg = Egg::new(id, rarity, &mut self.rng, now);
+                let bonus = self.event_bonus();
+                let egg = Egg::new(id, rarity, &mut self.rng, now, bonus.elements, bonus.bias());
                 let title = egg.title().to_string();
                 self.eggs.push(egg);
                 format!("Куплено яйцо: {}.", title)
             }
             OfferKind::Gacha => {
-                let rarity = self.player.gacha.roll(&mut self.rng);
+                let grade = self.player.gacha.roll_grade(&mut self.rng);
                 let id = self.new_id();
-                let egg = Egg::new(id, rarity, &mut self.rng, now);
+                let bonus = self.event_bonus();
+                let egg = Egg::new(id, grade, &mut self.rng, now, bonus.elements, bonus.bias());
                 let title = egg.title().to_string();
                 self.eggs.push(egg);
-                format!("Гача-яйцо: выпало {}.", title)
+                format!("Гача: выпало {}.", title)
             }
             OfferKind::Artifact(id) => {
                 self.player.inventory.add_artifact(id);
@@ -855,10 +1087,37 @@ impl GameState {
 
     // ---------------------------------------------------------------- бои ---
 
+    /// Бонус текущего события (для боя, яиц и походов).
+    pub fn event_bonus(&self) -> EventBonus {
+        EventBonus::for_event(self.event.as_ref(), now_secs())
+    }
+
+    /// Яйцо-подарок за первое прохождение босса: один раз на зону.
+    fn boss_egg_gift(&mut self, grade: Rarity, why: &str) {
+        if self.eggs.len() >= MAX_EGGS {
+            self.player.inventory.add_coins(egg_price(grade) / 2);
+            self.log("Инкубатор полон — яйцо продано торговцу.");
+            return;
+        }
+        let id = self.new_id();
+        let bonus = self.event_bonus();
+        let egg = Egg::new(
+            id,
+            grade,
+            &mut self.rng,
+            now_secs(),
+            bonus.elements,
+            bonus.bias(),
+        );
+        let title = egg.title().to_string();
+        self.eggs.push(egg);
+        self.log(format!("{} яйцо: {}!", why, title));
+    }
+
     pub fn start_battle(
         &mut self,
         zone_idx: usize,
-        boss: bool,
+        kind: BattleKind,
         now: u64,
     ) -> Result<String, String> {
         if self.battle.is_some() {
@@ -878,38 +1137,40 @@ impl GameState {
             }
             p.can_battle()?;
         }
-        let zone = crate::data::ZONES.get(zone_idx).ok_or("Нет такой зоны")?;
-        let avg = squad_pets.iter().map(|p| p.level).sum::<u32>() as f32 / squad_pets.len() as f32;
-        let need = if boss {
-            zone.boss.level.saturating_sub(1)
-        } else {
-            zone.req_level
+        let pets_owned: Vec<Pet> = squad_pets.iter().map(|p| (*p).clone()).collect();
+        let zone = ZONES.get(zone_idx).ok_or("Нет такой зоны")?;
+        let avg = pets_owned.iter().map(|p| p.level).sum::<u32>() as f32 / pets_owned.len() as f32;
+        // редкий босс иногда выходит сам, если отряд уже достаточно силён
+        let rare_need = (zone.req_level + zone.boss_rare.level_offset).saturating_sub(2);
+        let mut kind = kind;
+        if kind == BattleKind::Boss && avg >= rare_need as f32 && self.rng.chance(22.0) {
+            kind = BattleKind::RareBoss;
+        }
+        let (need, what) = match kind {
+            BattleKind::Mobs => (zone.req_level, "зоны"),
+            BattleKind::Boss => (
+                (zone.req_level + zone.boss.level_offset).saturating_sub(1),
+                "обычного босса",
+            ),
+            BattleKind::RareBoss => (rare_need, "редкого босса"),
         };
         if avg < need as f32 {
-            return Err(if boss {
-                format!(
-                    "Для босса нужен средний уровень отряда {} (сейчас {:.1}).",
-                    need, avg
-                )
-            } else {
-                format!(
-                    "Слишком опасно: нужен средний уровень отряда {} (сейчас {:.1}).",
-                    need, avg
-                )
-            });
+            return Err(format!(
+                "Для {} нужен средний уровень отряда {} (сейчас {:.1}).",
+                what, need, avg
+            ));
         }
-        let pets_owned: Vec<Pet> = squad_pets.into_iter().cloned().collect();
         let refs: Vec<&Pet> = pets_owned.iter().collect();
-        let battle = Battle::new(zone_idx, boss, &refs, &mut self.rng);
+        let event = EventBonus::for_event(self.event.as_ref(), now);
+        let battle = Battle::new(zone_idx, kind, &refs, &mut self.rng, event);
         self.battle = Some(battle);
         self.battle_rewards_applied = false;
-        let _ = now;
         Ok(format!(
             "Бой начался: {}.",
-            if boss {
-                "босс зоны"
-            } else {
-                "мобы"
+            match kind {
+                BattleKind::Mobs => "мобы",
+                BattleKind::Boss => "босс зоны",
+                BattleKind::RareBoss => "редкий босс",
             }
         ))
     }
@@ -970,15 +1231,35 @@ impl GameState {
                 }
                 if let Some(rarity) = rewards.egg {
                     if self.eggs.len() < MAX_EGGS {
-                        let egg = Egg::new(self.new_id(), rarity, &mut self.rng, now_secs());
+                        let bonus = self.event_bonus();
+                        let egg = Egg::new(
+                            self.new_id(),
+                            rarity,
+                            &mut self.rng,
+                            now_secs(),
+                            bonus.elements,
+                            bonus.bias(),
+                        );
                         self.eggs.push(egg);
+                        self.log(format!("Найдено яйцо: {}!", rarity.egg_name()));
                     } else {
                         self.player.inventory.add_coins(egg_price(rarity));
+                        self.log("Инкубатор был полон — яйцо продано торговцу.");
                     }
                 }
                 self.stats.battles_won += 1;
                 let is_boss = battle.is_boss;
+                let rare = battle.rare_boss;
                 let zone_idx = battle.zone;
+                if rare && !self.stats.rare_bosses_beaten.contains(&zone_idx) {
+                    self.stats.rare_bosses_beaten.push(zone_idx);
+                    self.player.inventory.add(Resource::Crystal, 7);
+                    self.player.inventory.add(Resource::Essence, 5);
+                    self.log(
+                        "Впервые повержен редкий босс зоны! Бонус: 7 кристаллов и 5 эссенции.",
+                    );
+                    self.boss_egg_gift(Rarity::Rare, "Редкий босс оставил");
+                }
                 if is_boss && !self.stats.bosses_beaten.contains(&zone_idx) {
                     self.stats.bosses_beaten.push(zone_idx);
                     self.player.inventory.add(Resource::Crystal, 3);
@@ -1000,13 +1281,20 @@ impl GameState {
                         self.player.inventory.add(Resource::Crystal, 4);
                         self.log("Все реликвии уже собраны — бонус: 4 кристалла.");
                     }
+                    self.boss_egg_gift(Rarity::Common, "Первый босс зоны оставил");
                 }
-                // опыт всем участникам
-                let exp = rewards.exp;
+                // опыт всем участникам (событие щедрее к своим стихиям)
+                let event_xp = battle.event;
                 let pet_ids: Vec<u64> = battle.squad.iter().filter_map(|c| c.pet_id).collect();
                 for id in &pet_ids {
                     let mut lines = Vec::new();
                     if let Some(pet) = self.pet_mut(*id) {
+                        let bonus = if event_xp.boosts(pet.element()) {
+                            event_xp.xp
+                        } else {
+                            1.0
+                        };
+                        let exp = (rewards.exp as f32 * bonus) as u32;
                         let levels = pet.gain_exp(exp);
                         if !levels.is_empty() {
                             lines.push(format!(
@@ -1146,7 +1434,8 @@ impl GameState {
             .filter_map(|id| self.pet(*id).cloned())
             .collect();
         let refs: Vec<&Pet> = pets.iter().collect();
-        let mut outcome = exp.resolve(&refs);
+        let bonus = self.event_bonus();
+        let mut outcome = exp.resolve(&refs, bonus);
 
         for (res, n) in &outcome.loot {
             self.player.inventory.add(*res, *n);
@@ -1171,7 +1460,15 @@ impl GameState {
         }
         if let Some(rarity) = outcome.egg {
             if self.eggs.len() < MAX_EGGS {
-                let egg = Egg::new(self.new_id(), rarity, &mut self.rng, now);
+                let bonus = self.event_bonus();
+                let egg = Egg::new(
+                    self.new_id(),
+                    rarity,
+                    &mut self.rng,
+                    now,
+                    bonus.elements,
+                    bonus.bias(),
+                );
                 let title = egg.title().to_string();
                 self.eggs.push(egg);
                 outcome.lines.push(format!("Найдено яйцо: {}!", title));
@@ -1414,7 +1711,7 @@ mod tests {
     #[test]
     fn battle_is_playable_through_game_state() {
         let mut gs = game_with_pets();
-        gs.start_battle(0, false, now_secs()).unwrap();
+        gs.start_battle(0, BattleKind::Mobs, now_secs()).unwrap();
         let mut guard = 0;
         while gs
             .battle
@@ -1519,7 +1816,7 @@ mod tests {
             let _ = gs.play(pet_id);
             let _ = gs.train(pet_id);
             let _ = gs.pat(pet_id);
-            let _ = gs.start_battle(0, false, now);
+            let _ = gs.start_battle(0, BattleKind::Mobs, now);
             let mut guard = 0;
             while gs
                 .battle

@@ -76,6 +76,27 @@ pub fn visible_len(s: &str) -> usize {
     len
 }
 
+/// Убрать ANSI-последовательности, получив чистый текст.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn truncate_visible(s: &str, max: usize) -> String {
     if visible_len(s) <= max {
         return s.to_string();

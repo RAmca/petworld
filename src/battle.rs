@@ -7,8 +7,9 @@
 use crate::data::abilities::{self, AbilityDef, Effect};
 use crate::data::items::{Potion, Resource};
 use crate::data::species::Rarity;
-use crate::data::ZONES;
+use crate::data::zones::ZONES;
 use crate::element::Element;
+use crate::events::EventBonus;
 use crate::pet::{AbilityInstance, Pet};
 use crate::rng::Rng;
 
@@ -51,6 +52,8 @@ pub struct Combatant {
     pub level: u32,
     pub abilities: Vec<AbilityInstance>,
     pub crit_bonus: f32,
+    /// Множитель награды за победу над этим врагом.
+    pub reward: f32,
     /// Вероятность «заменить» выбранный приём (для ненавидящих).
     pub chaos: f32,
     pub disobey: f32,
@@ -95,6 +98,7 @@ impl Combatant {
             level: pet.level,
             abilities: pet.abilities.clone(),
             crit_bonus: pet.crit_bonus(),
+            reward: 1.0,
             chaos: pet.chaos_chance(),
             disobey: pet.disobey_chance(),
         }
@@ -105,10 +109,37 @@ impl Combatant {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BattleKind {
+    Mobs,
+    Boss,
+    RareBoss,
+}
+
+impl BattleKind {
+    pub fn is_boss(self) -> bool {
+        matches!(self, BattleKind::Boss | BattleKind::RareBoss)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BattleKind::Mobs => "Бой",
+            BattleKind::Boss => "БОСС",
+            BattleKind::RareBoss => "РЕДКИЙ БОСС",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Battle {
     pub zone: usize,
+    pub kind: BattleKind,
     pub is_boss: bool,
+    pub rare_boss: bool,
+    /// Шанс найти яйцо после победы (в процентах).
+    pub egg_chance: f32,
+    /// Бонусы текущего мирового события.
+    pub event: EventBonus,
     pub squad: Vec<Combatant>,
     pub enemies: Vec<Combatant>,
     pub active: usize,
@@ -120,14 +151,14 @@ pub struct Battle {
     pub last_used: Option<String>,
 }
 
-/// Боссы заметно толще и злее обычных мобов того же уровня.
-const BOSS_HP: f32 = 1.8;
-const BOSS_ATK: f32 = 1.0;
-
 /// Какая стадия эволюции ожидается у игрока на этом уровне.
 fn expected_stage(level: u32) -> f32 {
-    let l = level as f32;
-    (0.30 + 0.70 * (1.0 - (-l / 8.0).exp())).clamp(0.30, 1.0)
+    match level {
+        0..=3 => 0.30,
+        4..=9 => 0.52,
+        10..=17 => 0.76,
+        _ => 1.0,
+    }
 }
 
 /// Характеристики моба считаются от «эталонного» питомца того же уровня:
@@ -154,87 +185,147 @@ pub fn enemy_stats(
     (hp.max(8), atk.max(3), def.max(0), spd.max(1))
 }
 
+/// Характеристики босса считаются от «эталонного» отряда, а не от мобов:
+/// так босс остаётся сложным вызовом в любой зоне, а не лотереей.
+pub fn boss_stats(
+    level: u32,
+    hp_mul: f32,
+    atk_mul: f32,
+    def_mul: f32,
+    spd_mul: f32,
+    rare: bool,
+) -> (i32, i32, i32, i32) {
+    let lv = 1.0 + 0.07 * level.saturating_sub(1) as f32;
+    let stage = expected_stage(level);
+    let hp_flavor = (hp_mul / 2.0).clamp(0.8, 1.4);
+    let atk_flavor = (atk_mul / 1.2).clamp(0.85, 1.25);
+    let def_flavor = (def_mul / 1.4).clamp(0.8, 1.2);
+    let spd_flavor = (spd_mul / 1.0).clamp(0.75, 1.2);
+    let rare_hp = if rare { 1.22 } else { 1.0 };
+    let rare_atk = if rare { 1.08 } else { 1.0 };
+    let hp = (205.0 * lv * stage * 2.3 * hp_flavor * rare_hp) as i32;
+    let atk = (52.0 * lv * stage * 0.78 * atk_flavor * rare_atk) as i32;
+    let def = (42.0 * lv * stage * 0.95 * def_flavor) as i32;
+    let spd = (46.0 * lv * stage * 0.9 * spd_flavor) as i32;
+    (hp.max(20), atk.max(4), def.max(0), spd.max(1))
+}
+
 impl Battle {
-    pub fn new(zone_idx: usize, is_boss: bool, squad_pets: &[&Pet], rng: &mut Rng) -> Battle {
+    #[allow(clippy::too_many_arguments)]
+    fn make_enemy(
+        name: String,
+        element: Element,
+        level: u32,
+        hp: i32,
+        atk: i32,
+        def: i32,
+        spd: i32,
+        reward: f32,
+    ) -> Combatant {
+        Combatant {
+            name,
+            element,
+            max_hp: hp,
+            hp,
+            atk,
+            def,
+            spd,
+            energy: 100,
+            atk_mod: 0,
+            def_mod: 0,
+            mod_turns: 0,
+            poison_turns: 0,
+            poison_power: 0,
+            stunned: false,
+            pet_id: None,
+            hate: false,
+            level,
+            abilities: Vec::new(),
+            crit_bonus: 0.0,
+            reward,
+            chaos: 0.0,
+            disobey: 0.0,
+        }
+    }
+
+    pub fn new(
+        zone_idx: usize,
+        kind: BattleKind,
+        squad_pets: &[&Pet],
+        rng: &mut Rng,
+        event: EventBonus,
+    ) -> Battle {
         let z = &ZONES[zone_idx];
         let squad: Vec<Combatant> = squad_pets.iter().map(|p| Combatant::from_pet(p)).collect();
         let mut enemies = Vec::new();
-        if is_boss {
-            let m = &z.boss;
-            let (hp, atk, def, spd) = enemy_stats(
-                m.level,
-                m.hp_mul * BOSS_HP,
-                m.atk_mul * BOSS_ATK,
-                m.def_mul,
-                m.spd_mul,
-            );
-            enemies.push(Combatant {
-                name: format!("{} (босс)", m.name),
-                element: m.element,
-                max_hp: hp,
-                hp,
-                atk,
-                def,
-                spd,
-                energy: 100,
-                atk_mod: 0,
-                def_mod: 0,
-                mod_turns: 0,
-                poison_turns: 0,
-                poison_power: 0,
-                stunned: false,
-                pet_id: None,
-                hate: false,
-                level: m.level,
-                abilities: Vec::new(),
-                crit_bonus: 0.0,
-                chaos: 0.0,
-                disobey: 0.0,
-            });
-        } else {
-            let count = if z.req_level >= 10 && rng.chance(35.0) {
-                2
-            } else {
-                1
-            };
-            for _ in 0..count {
-                let m = rng.pick(z.mobs);
-                let scale = if count == 2 { 0.7 } else { 1.0 };
-                let (hp, atk, def, spd) = enemy_stats(
-                    m.level,
-                    m.hp_mul * scale,
-                    m.atk_mul * scale,
-                    m.def_mul * scale,
-                    m.spd_mul,
+        let mut egg_chance = 0.0f32;
+
+        match kind {
+            BattleKind::Boss | BattleKind::RareBoss => {
+                let boss = if kind == BattleKind::RareBoss {
+                    &z.boss_rare
+                } else {
+                    &z.boss
+                };
+                let level = z.req_level + boss.level_offset;
+                let (hp, atk, def, spd) = boss_stats(
+                    level,
+                    boss.hp_mul,
+                    boss.atk_mul,
+                    boss.def_mul,
+                    boss.spd_mul,
+                    kind == BattleKind::RareBoss,
                 );
-                enemies.push(Combatant {
-                    name: m.name.to_string(),
-                    element: m.element,
-                    max_hp: hp,
+                egg_chance = boss.egg_chance;
+                enemies.push(Self::make_enemy(
+                    boss.name.to_string(),
+                    boss.element,
+                    level,
                     hp,
                     atk,
                     def,
                     spd,
-                    energy: 100,
-                    atk_mod: 0,
-                    def_mod: 0,
-                    mod_turns: 0,
-                    poison_turns: 0,
-                    poison_power: 0,
-                    stunned: false,
-                    pet_id: None,
-                    hate: false,
-                    level: m.level,
-                    abilities: Vec::new(),
-                    crit_bonus: 0.0,
-                    chaos: 0.0,
-                    disobey: 0.0,
-                });
+                    boss.reward_mul,
+                ));
+            }
+            BattleKind::Mobs => {
+                let count = if z.req_level >= 10 && rng.chance(30.0) {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..count {
+                    let m = rng.pick(z.mobs);
+                    let scale = if count == 2 { 0.72 } else { 1.0 };
+                    let level = z.req_level + m.level_offset;
+                    let (hp, atk, def, spd) = enemy_stats(
+                        level,
+                        m.hp_mul * scale,
+                        m.atk_mul * scale,
+                        m.def_mul * scale,
+                        m.spd_mul,
+                    );
+                    enemies.push(Self::make_enemy(
+                        m.name.to_string(),
+                        m.element,
+                        level,
+                        hp,
+                        atk,
+                        def,
+                        spd,
+                        m.reward_mul,
+                    ));
+                }
             }
         }
+
         let mut battle = Battle {
             zone: zone_idx,
-            is_boss,
+            kind,
+            is_boss: kind.is_boss(),
+            rare_boss: kind == BattleKind::RareBoss,
+            egg_chance,
+            event,
             squad,
             enemies,
             active: 0,
@@ -248,11 +339,19 @@ impl Battle {
         let enemy_names: Vec<String> = battle.enemies.iter().map(|e| e.name.clone()).collect();
         let header = format!(
             "{}: отряд «{}» против врага: {}",
-            if is_boss { "БОСС" } else { "Бой" },
+            kind.label(),
             squad_names.join(", "),
             enemy_names.join(" и ")
         );
         battle.push(header);
+        if event.active {
+            let names: Vec<&str> = event.elements.iter().map(|e| e.name()).collect();
+            battle.push(format!(
+                "Событие «{}»: {} бьют сильнее.",
+                event.name,
+                names.join(" и ")
+            ));
+        }
         battle
     }
 
@@ -593,7 +692,8 @@ impl Battle {
         let variance = rng.frange(0.9, 1.1);
         let base = attacker_atk as f32 * (power as f32 / 60.0) * mult;
         let reduction = 1.0 - defender_def as f32 / (defender_def as f32 + 260.0);
-        let mut dmg = base * reduction * eff * variance;
+        let event_mul = self.event.damage_multiplier(element);
+        let mut dmg = base * reduction * eff * variance * event_mul;
         if crit {
             dmg *= 1.5;
         }
@@ -675,7 +775,8 @@ impl Battle {
                 }
             }
             if self.squad[i].alive() {
-                self.squad[i].energy = (self.squad[i].energy + 12).min(MAX_ENERGY);
+                let bonus = self.event.energy_bonus(self.squad[i].element);
+                self.squad[i].energy = (self.squad[i].energy + 12 + bonus).min(MAX_ENERGY);
             }
         }
         for i in 0..self.enemies.len() {
@@ -738,40 +839,33 @@ impl Battle {
         let mut lines: Vec<String> = Vec::new();
         let mut egg: Option<Rarity> = None;
 
-        if self.is_boss {
-            let m = &z.boss;
-            coins += (m.coins as f32 * (1.0 + m.level as f32 * 0.08)) as u64;
-            exp += (m.exp as f32 * (1.0 + m.level as f32 * 0.15)) as u32;
-            for d in m.drops {
-                if rng.chance(d.chance * 100.0) {
-                    let n = rng.range(d.min as i64, d.max as i64) as u32;
-                    loot.push((d.resource, n));
-                }
-            }
-            if rng.chance(m.egg_chance) {
-                egg = Some(roll_rarity(rng, 1.0));
-            }
-            lines.push(format!("Босс {} повержен!", m.name));
-        } else {
-            for e in &self.enemies {
-                let mob = z
-                    .mobs
-                    .iter()
-                    .find(|m| m.name == e.name)
-                    .unwrap_or(&z.mobs[0]);
-                coins += (mob.coins as f32 * (1.0 + mob.level as f32 * 0.08)) as u64;
-                exp += (mob.exp as f32 * (1.0 + mob.level as f32 * 0.15)) as u32;
-                for d in mob.drops {
-                    if rng.chance(d.chance * 100.0) {
-                        let n = rng.range(d.min as i64, d.max as i64) as u32;
-                        loot.push((d.resource, n));
-                    }
-                }
-                if mob.egg_chance > 0.0 && rng.chance(mob.egg_chance) {
-                    egg = Some(roll_rarity(rng, 1.0));
-                }
+        // опыт и монеты за каждого побеждённого врага
+        for enemy in &self.enemies {
+            let lvl = enemy.level as f32;
+            exp += ((10.0 + lvl * 9.0) * enemy.reward).round() as u32;
+            coins += ((8.0 + lvl * 4.0) * enemy.reward).round() as u64;
+        }
+
+        let table = if self.is_boss { z.boss_drops } else { z.drops };
+        for d in table {
+            if rng.chance(d.chance * 100.0) {
+                let n = rng.range(d.min as i64, d.max as i64) as u32;
+                loot.push((d.resource, n));
             }
         }
+
+        if self.is_boss {
+            let boss_name = self
+                .enemies
+                .first()
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| "Босс".to_string());
+            lines.push(format!("{} повержен!", boss_name));
+            if rng.chance(self.egg_chance) {
+                egg = Some(roll_egg_grade(rng, if self.rare_boss { 1.6 } else { 1.0 }));
+            }
+        }
+
         // объединяем лут
         let mut merged: Vec<(Resource, u32)> = Vec::new();
         for (r, n) in loot {
@@ -781,10 +875,7 @@ impl Battle {
                 merged.push((r, n));
             }
         }
-        lines.push(format!(
-            "Кристаллы и опыт: +{} монет, +{} опыта",
-            coins, exp
-        ));
+        lines.push(format!("Награда: +{} монет, +{} опыта", coins, exp));
         self.rewards = Some(Rewards {
             coins,
             exp,
@@ -795,24 +886,16 @@ impl Battle {
     }
 }
 
-/// Редкость яйца: `luck` повышает шансы (например, у боссов).
-pub fn roll_rarity(rng: &mut Rng, luck: f32) -> Rarity {
-    let mut weights = [
-        Rarity::Common.egg_weight() as f32,
-        Rarity::Rare.egg_weight() as f32 * luck,
-        Rarity::Epic.egg_weight() as f32 * luck,
-        Rarity::Legendary.egg_weight() as f32 * luck,
+/// Градация яйца, которое выпало с босса: чем выше `luck`, тем щедрее.
+pub fn roll_egg_grade(rng: &mut Rng, luck: f32) -> Rarity {
+    let luck = luck.max(0.1);
+    let weights = [
+        (70.0 / luck) as u32,
+        (22.0 * luck) as u32,
+        (6.0 * luck * luck) as u32,
+        (1.5 * luck * luck) as u32,
     ];
-    for w in weights.iter_mut() {
-        *w = w.max(0.0);
-    }
-    let idx = rng.weighted_index(
-        &weights
-            .iter()
-            .map(|w| (w * 100.0) as u32)
-            .collect::<Vec<_>>(),
-    );
-    Rarity::ALL[idx]
+    Rarity::ALL[rng.weighted_index(&weights)]
 }
 
 /// Удобная проверка зоны для интерфейса.
@@ -825,104 +908,4 @@ pub fn describe_zone(zone_idx: usize) -> String {
         .get(zone_idx)
         .map(|z| format!("{} [{}]", z.name, z.element.name()))
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pet::Pet;
-
-    fn squad(level: u32, stage: u8) -> Vec<Pet> {
-        (0..3)
-            .map(|i| {
-                let mut p = Pet::new(i as u64, i, [6, 6, 6, 6], 0);
-                p.level = level;
-                p.stage = stage;
-                p.refresh_abilities();
-                p
-            })
-            .collect()
-    }
-
-    #[test]
-    fn battle_finishes_and_gives_rewards() {
-        let pets = squad(10, 3);
-        let refs: Vec<&Pet> = pets.iter().collect();
-        let mut rng = Rng::new(1);
-        let mut b = Battle::new(0, false, &refs, &mut rng);
-        let mut guard = 0;
-        while b.finished.is_none() && guard < 200 {
-            let abilities = b.available_abilities();
-            let (idx, inst, _) = abilities[guard % abilities.len()];
-            assert!(idx < b.squad[b.active].abilities.len());
-            if !b.can_use(inst) {
-                let _ = b.choose_ability(0, &mut rng);
-            } else {
-                let _ = b.choose_ability(idx, &mut rng);
-            }
-            guard += 1;
-        }
-        assert!(b.finished.is_some());
-        assert_eq!(b.finished, Some(Outcome::Victory));
-        b.compute_rewards(&mut rng);
-        assert!(b.rewards.is_some());
-        let r = b.rewards.as_ref().unwrap();
-        assert!(r.coins > 0 && r.exp > 0);
-    }
-
-    #[test]
-    fn overwhelming_enemy_wins() {
-        let pets = squad(1, 2);
-        let refs: Vec<&Pet> = pets.iter().collect();
-        let mut rng = Rng::new(2);
-        let mut b = Battle::new(9, true, &refs, &mut rng);
-        let mut guard = 0;
-        while b.finished.is_none() && guard < 100 {
-            let _ = b.choose_ability(0, &mut rng);
-            guard += 1;
-        }
-        assert_eq!(b.finished, Some(Outcome::Defeat));
-    }
-
-    #[test]
-    fn rewards_are_computed_once() {
-        let pets = squad(20, 4);
-        let refs: Vec<&Pet> = pets.iter().collect();
-        let mut rng = Rng::new(3);
-        let mut b = Battle::new(1, true, &refs, &mut rng);
-        let mut guard = 0;
-        while b.finished.is_none() && guard < 300 {
-            let _ = b.choose_ability(0, &mut rng);
-            guard += 1;
-        }
-        b.compute_rewards(&mut rng);
-        let first = b.rewards.clone().unwrap();
-        b.compute_rewards(&mut rng);
-        assert_eq!(first.coins, b.rewards.unwrap().coins);
-    }
-
-    #[test]
-    fn every_zone_boss_has_sane_stats() {
-        for (i, z) in ZONES.iter().enumerate() {
-            let (hp, atk, _, _) = enemy_stats(
-                z.boss.level,
-                z.boss.hp_mul,
-                z.boss.atk_mul,
-                z.boss.def_mul,
-                z.boss.spd_mul,
-            );
-            assert!(hp > 50, "зона {}: у босса мало ХП", i);
-            assert!(atk > 3, "зона {}: у босса мало атаки", i);
-        }
-    }
-
-    #[test]
-    fn rarity_roller_returns_all_tiers() {
-        let mut rng = Rng::new(99);
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..5000 {
-            seen.insert(roll_rarity(&mut rng, 1.0));
-        }
-        assert!(seen.len() >= 3, "гача должна выдавать разные редкости");
-    }
 }

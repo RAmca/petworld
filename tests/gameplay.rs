@@ -60,7 +60,8 @@ fn egg_to_battle_to_expedition_to_save() {
     gs.pets[0].care.vigor = 80.0;
     gs.pets[0].care.health = 90.0;
     let now2 = now + 10;
-    gs.start_battle(0, false, now2).unwrap();
+    gs.start_battle(0, petworld::battle::BattleKind::Mobs, now2)
+        .unwrap();
     let mut guard = 0;
     while gs
         .battle
@@ -181,7 +182,7 @@ fn gacha_fills_incubator_and_hatches() {
     assert_eq!(gs.player.gacha.pulls, 3);
     let egg = gs.eggs[0].clone();
     let id = egg.id;
-    gs.hatch_egg(id, now + 4 * 3600).unwrap();
+    gs.hatch_egg(id, now + 8 * 3600).unwrap();
     assert_eq!(gs.pets.len(), 1);
     assert_eq!(gs.pets[0].species, egg.species);
 }
@@ -267,7 +268,8 @@ fn ui_renders_all_screens_without_panic() {
         }
     }
     // экран боя тоже должен рисоваться
-    gs.start_battle(0, false, gs.last_tick).unwrap();
+    gs.start_battle(0, petworld::battle::BattleKind::Mobs, gs.last_tick)
+        .unwrap();
     app.gs = gs;
     app.screen = Screen::Battle;
     let rendered = app.render();
@@ -390,6 +392,190 @@ fn pet_in_expedition_cannot_fight() {
     let id = add_pet(&mut gs, Element::Earth, 8, 3);
     gs.squad_add(id).unwrap();
     gs.start_expedition(0, 0, vec![id], gs.last_tick).unwrap();
-    let err = gs.start_battle(0, false, gs.last_tick).unwrap_err();
+    let err = gs
+        .start_battle(0, petworld::battle::BattleKind::Mobs, gs.last_tick)
+        .unwrap_err();
     assert!(err.contains("поход"), "сообщение: {}", err);
+}
+
+fn add_species(gs: &mut GameState, id: &str, level: u32, stage: u8) -> u64 {
+    let idx = petworld::data::species_index(id).expect("вид существует");
+    let pid = gs.new_id();
+    let mut pet = Pet::new(pid, idx, [6, 6, 6, 6], gs.last_tick);
+    pet.stage = stage;
+    pet.level = level;
+    pet.refresh_abilities();
+    gs.pets.push(pet);
+    pid
+}
+
+#[test]
+fn altar_breeds_an_egg_and_costs_resources() {
+    let mut gs = fresh_game();
+    let a = add_pet(&mut gs, Element::Fire, 20, 4);
+    let b = add_pet(&mut gs, Element::Water, 20, 4);
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    let now = gs.last_tick;
+    let crystals = gs.player.inventory.count(Resource::Crystal);
+    let msg = gs.breed(a, b, now).unwrap();
+    assert!(msg.contains("Алтарь"));
+    assert_eq!(gs.eggs.len(), 1);
+    assert_eq!(gs.player.inventory.count(Resource::Crystal), crystals - 8);
+    // повторный ритуал — на перерыве
+    let crystals2 = gs.player.inventory.count(Resource::Crystal);
+    assert!(gs.breed(a, b, now + 60).is_err());
+    assert_eq!(gs.player.inventory.count(Resource::Crystal), crystals2);
+    // а через три часа можно снова
+    assert!(gs
+        .breed(a, b, now + petworld::game::BREED_COOLDOWN + 1)
+        .is_ok());
+}
+
+#[test]
+fn altar_requires_adult_pets() {
+    let mut gs = fresh_game();
+    let a = add_pet(&mut gs, Element::Fire, 20, 4);
+    let b = add_pet(&mut gs, Element::Water, 20, 3);
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    let err = gs.breed(a, b, gs.last_tick).unwrap_err();
+    assert!(err.contains("юн"), "сообщение: {}", err);
+}
+
+#[test]
+fn ritual_starts_an_event_for_a_chosen_element() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    gs.player.inventory.add_coins(1_000);
+    let now = gs.last_tick;
+    gs.summon_event(Element::Ice, now).unwrap();
+    let ev = gs.event.expect("событие активно");
+    assert!(ev.is_active(now));
+    assert!(ev.boosts(Element::Ice));
+    assert!(gs.event_bonus().active);
+    // повторный ритуал во время события запрещён
+    assert!(gs.summon_event(Element::Fire, now + 60).is_err());
+    assert!(ev.remaining(now) > 0);
+}
+
+#[test]
+fn legendary_pet_chooses_light_branch() {
+    let mut gs = fresh_game();
+    let id = add_species(&mut gs, "light_sun", 20, 4);
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    assert!(gs.evolution_needs_choice(id));
+    assert!(gs.evolve_pet(id).is_err(), "нужен выбор ветки");
+    let options = gs.branch_options(id);
+    assert!(options.contains(&Element::Love));
+    gs.evolve_pet_with(id, Some(Element::Love)).unwrap();
+    let pet = gs.pet(id).unwrap();
+    assert_eq!(pet.stage, 5);
+    assert_eq!(pet.element(), Element::Love);
+    assert_eq!(pet.base_element(), Element::Light);
+    assert!(pet.knows("love_pulse"), "приёмы новой стихии");
+    assert!(!pet.knows("light_ray"), "старые приёмы ушли");
+    // сохранение сохраняет ветку
+    let back = from_save(&to_save(&gs)).unwrap();
+    assert_eq!(back.pets[0].variant, Some(Element::Love));
+    assert_eq!(back.pets[0].element(), Element::Love);
+}
+
+#[test]
+fn rare_boss_is_harder_and_gives_egg_more_often() {
+    let mut gs = fresh_game();
+    let a = add_pet(&mut gs, Element::Light, 30, 5);
+    let b = add_pet(&mut gs, Element::Fire, 30, 5);
+    let c = add_pet(&mut gs, Element::Water, 30, 5);
+    gs.squads[0].members = vec![a, b, c];
+    gs.start_battle(7, petworld::battle::BattleKind::RareBoss, gs.last_tick)
+        .unwrap();
+    let battle = gs.battle.as_ref().unwrap();
+    assert!(battle.rare_boss);
+    assert_eq!(battle.kind, petworld::battle::BattleKind::RareBoss);
+    assert!(battle.egg_chance >= 5.0, "у редкого босса шанс яйца выше");
+}
+
+#[test]
+fn events_survive_save_and_restore() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add(Resource::Crystal, 20);
+    gs.player.inventory.add(Resource::Essence, 20);
+    gs.player.inventory.add_coins(1_000);
+    gs.summon_event(Element::Sound, gs.last_tick).unwrap();
+    let back = from_save(&to_save(&gs)).unwrap();
+    assert!(back.event.is_some());
+    assert!(back.event.unwrap().boosts(Element::Sound));
+}
+
+#[test]
+fn new_elements_have_species_and_abilities() {
+    for element in [Element::Sound, Element::Blood, Element::Ice] {
+        let sp = petworld::data::species_by_element(element);
+        assert!(!sp.is_empty(), "нет вида для {}", element.name());
+        let abilities = petworld::data::species_abilities(element);
+        assert_eq!(abilities.len(), 4, "у {} не 4 приёма", element.name());
+        assert!(petworld::data::hate_ability_for(element).is_some());
+    }
+}
+
+#[test]
+fn ui_renders_altar_branch_and_all_new_screens() {
+    fmt::set_color(false);
+    let mut gs = fresh_game();
+    let a = add_species(&mut gs, "light_sun", 20, 4);
+    let b = add_pet(&mut gs, Element::Fire, 20, 4);
+    gs.player.inventory.add(Resource::Crystal, 9);
+    gs.player.inventory.add(Resource::Essence, 9);
+    let egg_id = gs.new_id();
+    let laid = gs.last_tick;
+    gs.eggs.push(petworld::egg::Egg {
+        id: egg_id,
+        rarity: petworld::data::Rarity::Epic,
+        species: 3,
+        ivs: [4, 4, 4, 4],
+        shiny: false,
+        laid_at: laid,
+        ready_at: laid + 3600,
+    });
+    gs.event = Some(petworld::events::WorldEvent {
+        kind: 0,
+        started: gs.last_tick,
+        ends: gs.last_tick + 900,
+    });
+    let mut app = App::new(gs.clone(), "test.save".into());
+    app.autosave = false;
+    app.clear_screen = false;
+    let width = fmt::width();
+    for screen in [
+        Screen::Main,
+        Screen::Pets,
+        Screen::PetDetail(a),
+        Screen::Squad,
+        Screen::Zones,
+        Screen::Expeditions,
+        Screen::Shop,
+        Screen::Incubator,
+        Screen::Storage,
+        Screen::Altar,
+        Screen::Branch(a),
+        Screen::Help,
+    ] {
+        app.screen = screen;
+        let rendered = app.render();
+        for line in rendered.lines() {
+            assert!(
+                fmt::visible_len(line) <= width,
+                "строка длиннее экрана ({} > {}): {:?}",
+                fmt::visible_len(line),
+                width,
+                line
+            );
+        }
+    }
+    assert!(app.gs.event.is_some());
+    let _ = b;
+    fmt::set_color(true);
 }

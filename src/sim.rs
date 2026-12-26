@@ -81,6 +81,23 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
             let _ = gs.toggle_sleep(id);
         }
 
+        // алтарь: скрещивание взрослых и ритуалы стихии
+        if gs.breeding_ready_at == 0 || now >= gs.breeding_ready_at {
+            let adults: Vec<u64> = gs
+                .pets
+                .iter()
+                .filter(|p| p.stage >= 4 && !gs.pets_on_expedition().contains(&p.id))
+                .map(|p| p.id)
+                .collect();
+            if adults.len() >= 2 && gs.eggs.len() < MAX_EGGS && rng.chance(30.0) {
+                let _ = gs.breed(adults[0], adults[1], now);
+            }
+        }
+        if rng.chance(8.0) && (gs.event.is_none() || !gs.event.unwrap().is_active(now)) {
+            let element = petworld_element(&mut rng);
+            let _ = gs.summon_event(element, now);
+        }
+
         // надеваем свободные реликвии
         let used: Vec<&'static str> = gs.pets.iter().filter_map(|p| p.artifact).collect();
         let free_artifacts: Vec<String> = gs
@@ -157,8 +174,15 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
                 .map(|(i, _)| i)
                 .collect();
             if let Some(z) = unlocked.get(rng.pick_index(unlocked.len())).copied() {
-                let boss = rng.chance(25.0);
-                if gs.start_battle(z, boss, now).is_ok() {
+                let roll = rng.range(0, 100);
+                let kind = if roll < 12 {
+                    crate::battle::BattleKind::RareBoss
+                } else if roll < 38 {
+                    crate::battle::BattleKind::Boss
+                } else {
+                    crate::battle::BattleKind::Mobs
+                };
+                if gs.start_battle(z, kind, now).is_ok() {
                     report.battles += 1;
                 }
             }
@@ -340,6 +364,10 @@ pub fn check_invariants(gs: &GameState) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn petworld_element(rng: &mut Rng) -> crate::element::Element {
+    *rng.pick(&crate::element::Element::ALL)
 }
 
 #[cfg(test)]

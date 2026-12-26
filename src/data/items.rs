@@ -309,6 +309,138 @@ pub static ARTIFACTS: &[Artifact] = &[
         spd: 0.0,
         crit: 0.0,
     },
+    Artifact {
+        id: "volcano_heart",
+        name: "Сердце Вулкана",
+        desc: "Ещё тёплое. Бьётся в такт землетрясениям.",
+        price: 2_100,
+        atk: 12.0,
+        def: 4.0,
+        hp: 8.0,
+        spd: 0.0,
+        crit: 0.0,
+    },
+    Artifact {
+        id: "siren_feather",
+        name: "Перо Сирены",
+        desc: "Если приложить к уху, слышно чужой голос.",
+        price: 1_950,
+        atk: 4.0,
+        def: 0.0,
+        hp: 0.0,
+        spd: 18.0,
+        crit: 4.0,
+    },
+    Artifact {
+        id: "frozen_tear",
+        name: "Замёрзшая слеза",
+        desc: "Не тает. Говорят, это чья-то последняя зима.",
+        price: 2_000,
+        atk: 0.0,
+        def: 14.0,
+        hp: 8.0,
+        spd: 0.0,
+        crit: 0.0,
+    },
+    Artifact {
+        id: "wolf_fang",
+        name: "Клык Волка",
+        desc: "Простой, крепкий, честный. Как хорошая драка.",
+        price: 1_550,
+        atk: 10.0,
+        def: 0.0,
+        hp: 0.0,
+        spd: 10.0,
+        crit: 2.0,
+    },
+    Artifact {
+        id: "blood_ruby",
+        name: "Кровавый Рубин",
+        desc: "Тянет силы из носителя и отдаёт взамен вдвое.",
+        price: 2_300,
+        atk: 18.0,
+        def: 0.0,
+        hp: -6.0,
+        spd: 2.0,
+        crit: 4.0,
+    },
+    Artifact {
+        id: "mirror_shield",
+        name: "Зеркальный Щит",
+        desc: "Отражает не только удары, но и самоуверенность.",
+        price: 2_050,
+        atk: 0.0,
+        def: 16.0,
+        hp: 4.0,
+        spd: 4.0,
+        crit: 0.0,
+    },
+    Artifact {
+        id: "bell",
+        name: "Колокольчик",
+        desc: "Звенит перед каждым ударом — и удар получается точнее.",
+        price: 1_850,
+        atk: 2.0,
+        def: 0.0,
+        hp: 0.0,
+        spd: 10.0,
+        crit: 9.0,
+    },
+    Artifact {
+        id: "tree_seed",
+        name: "Семя Древа",
+        desc: "Прорастает в самой сухой земле. И в самом сухом сердце.",
+        price: 2_200,
+        atk: 0.0,
+        def: 8.0,
+        hp: 20.0,
+        spd: 0.0,
+        crit: 0.0,
+    },
+    Artifact {
+        id: "magnet",
+        name: "Магнитный Кристалл",
+        desc: "Притягивает металл, удачу и неприятности.",
+        price: 1_700,
+        atk: 6.0,
+        def: 12.0,
+        hp: 0.0,
+        spd: 0.0,
+        crit: 0.0,
+    },
+    Artifact {
+        id: "venom_thorn",
+        name: "Ядовитый Шип",
+        desc: "Один укол — и враг уже думает не о бое.",
+        price: 1_900,
+        atk: 12.0,
+        def: 0.0,
+        hp: 0.0,
+        spd: 0.0,
+        crit: 8.0,
+    },
+    Artifact {
+        id: "sun_shard",
+        name: "Солнечный Осколок",
+        desc: "Тёплый даже в полночь.",
+        price: 2_250,
+        atk: 6.0,
+        def: 0.0,
+        hp: 12.0,
+        spd: 0.0,
+        crit: 4.0,
+    },
+    Artifact {
+        id: "moon_medallion",
+        name: "Лунный Медальон",
+        desc: "В полнолуние работает вдвое лучше.",
+        price: 2_100,
+        atk: 0.0,
+        def: 2.0,
+        hp: 0.0,
+        spd: 12.0,
+        crit: 6.0,
+    },
 ];
 
 pub fn artifact(id: &str) -> Option<&'static Artifact> {
@@ -417,692 +549,6 @@ impl Potion {
     }
 }
 
-// -------------------------------------------------------------------- бои ---
-
-pub struct Drop {
-    pub resource: Resource,
-    pub min: u32,
-    pub max: u32,
-    pub chance: f32,
-}
-
-pub struct Mob {
-    pub name: &'static str,
-    pub element: Element,
-    pub level: u32,
-    pub hp_mul: f32,
-    pub atk_mul: f32,
-    pub def_mul: f32,
-    pub spd_mul: f32,
-    pub exp: u32,
-    pub coins: u32,
-    pub drops: &'static [Drop],
-    /// Шанс выпадения яйца (в процентах) именно за победу над этим мобом.
-    pub egg_chance: f32,
-}
-
-pub struct Zone {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub element: Element,
-    pub req_level: u32,
-    pub desc: &'static str,
-    pub mobs: &'static [Mob],
-    pub boss: Mob,
-}
-
-macro_rules! drop {
-    ($res:ident, $min:literal, $max:literal, $ch:expr) => {
-        Drop {
-            resource: Resource::$res,
-            min: $min,
-            max: $max,
-            chance: $ch,
-        }
-    };
-}
-
-macro_rules! mob {
-    ($name:literal, $el:ident, $lvl:literal, $hp:literal, $atk:literal, $def:literal, $spd:literal,
-     $exp:literal, $coins:literal, [$($d:expr),* $(,)?], $egg:expr) => {
-        Mob {
-            name: $name,
-            element: Element::$el,
-            level: $lvl,
-            hp_mul: $hp,
-            atk_mul: $atk,
-            def_mul: $def,
-            spd_mul: $spd,
-            exp: $exp,
-            coins: $coins,
-            drops: &[$($d),*],
-            egg_chance: $egg,
-        }
-    };
-}
-
-pub static ZONES: &[Zone] = &[
-    Zone {
-        id: "meadow",
-        name: "Луговина новичков",
-        element: Element::Nature,
-        req_level: 1,
-        desc: "Мягкая трава, жуки и первая практика.",
-        mobs: &[
-            mob!(
-                "Травяной жук",
-                Nature,
-                1,
-                1.12,
-                0.92,
-                0.9,
-                1.0,
-                12,
-                10,
-                [drop!(Food, 1, 2, 0.6), drop!(Herb, 1, 1, 0.2)],
-                0.0
-            ),
-            mob!(
-                "Полевая мышь",
-                Earth,
-                2,
-                0.98,
-                1.03,
-                0.7,
-                1.3,
-                14,
-                12,
-                [drop!(Food, 1, 2, 0.5)],
-                0.0
-            ),
-            mob!(
-                "Слизень",
-                Toxic,
-                2,
-                1.4,
-                0.8,
-                1.1,
-                0.7,
-                15,
-                11,
-                [drop!(Water, 1, 2, 0.4)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Старый Дуб",
-            Nature,
-            5,
-            2.38,
-            1.15,
-            1.2,
-            0.7,
-            80,
-            90,
-            [drop!(Ore, 1, 2, 0.8), drop!(Herb, 2, 3, 0.7)],
-            8.0
-        ),
-    },
-    Zone {
-        id: "ash",
-        name: "Пепельная пустошь",
-        element: Element::Fire,
-        req_level: 4,
-        desc: "Здесь даже воздух обжигает.",
-        mobs: &[
-            mob!(
-                "Пепельный пёс",
-                Fire,
-                5,
-                1.26,
-                1.26,
-                0.8,
-                1.1,
-                26,
-                20,
-                [drop!(Ore, 1, 2, 0.5), drop!(Food, 1, 1, 0.4)],
-                0.0
-            ),
-            mob!(
-                "Угольный краб",
-                Fire,
-                6,
-                1.54,
-                1.03,
-                1.3,
-                0.7,
-                28,
-                22,
-                [drop!(Ore, 2, 3, 0.6)],
-                0.0
-            ),
-            mob!(
-                "Дымный дух",
-                Air,
-                6,
-                1.12,
-                1.38,
-                0.7,
-                1.4,
-                27,
-                21,
-                [drop!(Crystal, 1, 1, 0.10)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Пепельный Титан",
-            Fire,
-            8,
-            2.52,
-            1.26,
-            1.2,
-            0.8,
-            160,
-            170,
-            [drop!(Crystal, 1, 2, 0.6), drop!(Ore, 3, 4, 0.9)],
-            10.0
-        ),
-    },
-    Zone {
-        id: "creek",
-        name: "Ручей Слёз",
-        element: Element::Water,
-        req_level: 7,
-        desc: "Тихая вода и очень голодные рыбы.",
-        mobs: &[
-            mob!(
-                "Зубастая плотва",
-                Water,
-                8,
-                1.12,
-                1.26,
-                0.8,
-                1.2,
-                36,
-                28,
-                [drop!(Food, 2, 3, 0.7), drop!(Water, 2, 2, 0.5)],
-                0.0
-            ),
-            mob!(
-                "Речной змей",
-                Water,
-                9,
-                1.4,
-                1.15,
-                1.0,
-                1.1,
-                40,
-                30,
-                [drop!(Water, 3, 4, 0.6)],
-                0.0
-            ),
-            mob!(
-                "Мокрый дух",
-                Water,
-                9,
-                1.26,
-                1.38,
-                1.1,
-                1.0,
-                38,
-                29,
-                [drop!(Crystal, 1, 1, 0.12)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Хозяин Омута",
-            Water,
-            10,
-            2.66,
-            1.21,
-            1.25,
-            0.9,
-            220,
-            230,
-            [drop!(Crystal, 2, 3, 0.7), drop!(Water, 4, 6, 0.9)],
-            10.0
-        ),
-    },
-    Zone {
-        id: "thunder",
-        name: "Громовые скалы",
-        element: Element::Electric,
-        req_level: 10,
-        desc: "Волосы встают дыбом ещё на подходе.",
-        mobs: &[
-            mob!(
-                "Скальный гриф",
-                Air,
-                11,
-                1.26,
-                1.38,
-                0.9,
-                1.3,
-                50,
-                36,
-                [drop!(Food, 2, 3, 0.5), drop!(Ore, 1, 2, 0.4)],
-                0.0
-            ),
-            mob!(
-                "Заряженный валун",
-                Electric,
-                12,
-                1.96,
-                1.03,
-                1.5,
-                0.6,
-                54,
-                40,
-                [drop!(Ore, 2, 3, 0.7)],
-                0.0
-            ),
-            mob!(
-                "Искровой элементаль",
-                Electric,
-                12,
-                1.4,
-                1.49,
-                0.8,
-                1.4,
-                56,
-                42,
-                [drop!(Crystal, 1, 2, 0.15)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Громовой Владыка",
-            Electric,
-            13,
-            2.8,
-            1.32,
-            1.25,
-            1.0,
-            300,
-            320,
-            [drop!(Crystal, 2, 4, 0.8), drop!(Ore, 4, 6, 0.9)],
-            12.0
-        ),
-    },
-    Zone {
-        id: "mines",
-        name: "Кристальные шахты",
-        element: Element::Earth,
-        req_level: 13,
-        desc: "Тут пахнет рудой и опасностью.",
-        mobs: &[
-            mob!(
-                "Каменный страж",
-                Earth,
-                14,
-                1.82,
-                1.15,
-                1.7,
-                0.6,
-                66,
-                46,
-                [drop!(Ore, 3, 5, 0.8)],
-                0.0
-            ),
-            mob!(
-                "Ржавый бур",
-                Metal,
-                15,
-                1.54,
-                1.38,
-                1.3,
-                0.8,
-                70,
-                48,
-                [drop!(Ore, 2, 4, 0.7), drop!(Crystal, 1, 1, 0.15)],
-                0.0
-            ),
-            mob!(
-                "Подземный червь",
-                Earth,
-                15,
-                1.96,
-                1.15,
-                1.1,
-                0.9,
-                68,
-                47,
-                [drop!(Food, 2, 3, 0.5)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Смотритель Глубин",
-            Earth,
-            16,
-            2.94,
-            1.26,
-            1.3,
-            0.8,
-            380,
-            400,
-            [drop!(Crystal, 3, 5, 0.8), drop!(Ore, 6, 8, 1.0)],
-            14.0
-        ),
-    },
-    Zone {
-        id: "twilight",
-        name: "Сумеречный лес",
-        element: Element::Dark,
-        req_level: 16,
-        desc: "Свет сюда почти не доходит.",
-        mobs: &[
-            mob!(
-                "Теневая кошка",
-                Dark,
-                17,
-                1.26,
-                1.49,
-                0.9,
-                1.4,
-                82,
-                55,
-                [drop!(Herb, 2, 3, 0.5), drop!(Food, 2, 2, 0.4)],
-                0.0
-            ),
-            mob!(
-                "Гнилой пень",
-                Nature,
-                18,
-                2.1,
-                1.15,
-                1.4,
-                0.6,
-                86,
-                57,
-                [drop!(Herb, 3, 4, 0.7)],
-                0.0
-            ),
-            mob!(
-                "Шёпот в ветвях",
-                Psychic,
-                18,
-                1.4,
-                1.38,
-                1.0,
-                1.2,
-                88,
-                58,
-                [drop!(Crystal, 1, 2, 0.2)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Хранитель Сумрака",
-            Dark,
-            19,
-            2.8,
-            1.38,
-            1.25,
-            1.0,
-            470,
-            480,
-            [drop!(Crystal, 4, 6, 0.8), drop!(Herb, 4, 7, 1.0)],
-            16.0
-        ),
-    },
-    Zone {
-        id: "foundry",
-        name: "Заводной квартал",
-        element: Element::Metal,
-        req_level: 19,
-        desc: "Шестерёнки размером с дом и пар над головой.",
-        mobs: &[
-            mob!(
-                "Паровой раб",
-                Metal,
-                20,
-                1.96,
-                1.26,
-                1.6,
-                0.7,
-                100,
-                66,
-                [drop!(Ore, 4, 6, 0.8)],
-                0.0
-            ),
-            mob!(
-                "Сварочный искр",
-                Electric,
-                21,
-                1.4,
-                1.49,
-                1.0,
-                1.3,
-                104,
-                68,
-                [drop!(Crystal, 1, 2, 0.2)],
-                0.0
-            ),
-            mob!(
-                "Кислотный слив",
-                Toxic,
-                21,
-                1.68,
-                1.26,
-                1.1,
-                1.0,
-                102,
-                67,
-                [drop!(Water, 3, 4, 0.6)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Мастер-Механик",
-            Metal,
-            22,
-            2.94,
-            1.32,
-            1.3,
-            0.9,
-            560,
-            580,
-            [drop!(Crystal, 5, 7, 0.9), drop!(Ore, 8, 11, 1.0)],
-            18.0
-        ),
-    },
-    Zone {
-        id: "temple",
-        name: "Храм Света",
-        element: Element::Light,
-        req_level: 22,
-        desc: "Здесь врут даже собственные глаза.",
-        mobs: &[
-            mob!(
-                "Светлый страж",
-                Light,
-                23,
-                1.68,
-                1.38,
-                1.4,
-                1.0,
-                118,
-                78,
-                [drop!(Crystal, 2, 3, 0.3), drop!(Herb, 3, 4, 0.5)],
-                0.0
-            ),
-            mob!(
-                "Пламенный херувим",
-                Fire,
-                24,
-                1.4,
-                1.72,
-                1.0,
-                1.3,
-                122,
-                80,
-                [drop!(Food, 3, 4, 0.5)],
-                0.0
-            ),
-            mob!(
-                "Эхо молитвы",
-                Psychic,
-                24,
-                1.54,
-                1.49,
-                1.1,
-                1.1,
-                124,
-                82,
-                [drop!(Crystal, 1, 2, 0.2)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Аврора, Длань Света",
-            Light,
-            25,
-            3.08,
-            1.38,
-            1.3,
-            1.1,
-            660,
-            700,
-            [drop!(Crystal, 6, 9, 0.9), drop!(Essence, 2, 4, 0.8)],
-            20.0
-        ),
-    },
-    Zone {
-        id: "swamp",
-        name: "Токсичная топь",
-        element: Element::Toxic,
-        req_level: 26,
-        desc: "Дышать можно, но лучше через тряпку.",
-        mobs: &[
-            mob!(
-                "Пузырчатая тварь",
-                Toxic,
-                27,
-                1.96,
-                1.38,
-                1.2,
-                0.9,
-                140,
-                92,
-                [drop!(Water, 3, 5, 0.7), drop!(Herb, 2, 3, 0.4)],
-                0.0
-            ),
-            mob!(
-                "Ржавый ихтиандр",
-                Water,
-                28,
-                1.68,
-                1.49,
-                1.3,
-                1.0,
-                146,
-                95,
-                [drop!(Herb, 3, 5, 0.6)],
-                0.0
-            ),
-            mob!(
-                "Гнилостный мицелий",
-                Nature,
-                28,
-                2.1,
-                1.26,
-                1.4,
-                0.7,
-                148,
-                96,
-                [drop!(Herb, 4, 6, 0.8)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Мать Гнили",
-            Toxic,
-            29,
-            3.08,
-            1.38,
-            1.3,
-            1.0,
-            780,
-            830,
-            [drop!(Crystal, 6, 10, 0.9), drop!(Herb, 8, 12, 1.0)],
-            22.0
-        ),
-    },
-    Zone {
-        id: "rift",
-        name: "Разлом Бездны",
-        element: Element::Dark,
-        req_level: 30,
-        desc: "Самое глубокое место мира. Дальше — только звёзды.",
-        mobs: &[
-            mob!(
-                "Пустотный охотник",
-                Dark,
-                31,
-                1.82,
-                1.72,
-                1.2,
-                1.3,
-                165,
-                105,
-                [drop!(Crystal, 2, 4, 0.4)],
-                0.0
-            ),
-            mob!(
-                "Сломанный ангел",
-                Light,
-                33,
-                2.1,
-                1.61,
-                1.4,
-                1.1,
-                175,
-                110,
-                [drop!(Crystal, 3, 5, 0.5)],
-                0.0
-            ),
-            mob!(
-                "Кошмар-паразит",
-                Psychic,
-                34,
-                1.68,
-                1.84,
-                1.1,
-                1.4,
-                180,
-                112,
-                [drop!(Crystal, 2, 3, 0.4), drop!(Herb, 4, 6, 0.5)],
-                0.0
-            ),
-        ],
-        boss: mob!(
-            "Бездна, Первый Голод",
-            Dark,
-            34,
-            3.36,
-            1.49,
-            1.35,
-            1.1,
-            950,
-            1050,
-            [drop!(Crystal, 10, 15, 1.0), drop!(Ore, 10, 14, 1.0)],
-            28.0
-        ),
-    },
-];
-
-/// Стартовые зоны: стартовый питомец должен иметь возможность хоть где-то драться.
-pub fn zone(id: &str) -> Option<&'static Zone> {
-    ZONES.iter().find(|z| z.id == id)
-}
-
-pub fn zone_index(id: &str) -> Option<usize> {
-    ZONES.iter().position(|z| z.id == id)
-}
-
 // ---------------------------------------------------------------- походы ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1189,14 +635,14 @@ pub fn expedition_kind(id: &str) -> Option<&'static ExpeditionKind> {
 /// Цена за яйцо в магазине и в гаче.
 pub fn egg_price(rarity: crate::data::species::Rarity) -> u64 {
     match rarity {
-        crate::data::species::Rarity::Common => 260,
-        crate::data::species::Rarity::Rare => 720,
-        crate::data::species::Rarity::Epic => 1_800,
-        crate::data::species::Rarity::Legendary => 4_600,
+        crate::data::species::Rarity::Common => 1_800,
+        crate::data::species::Rarity::Rare => 4_200,
+        crate::data::species::Rarity::Epic => 9_000,
+        crate::data::species::Rarity::Legendary => 20_000,
     }
 }
 
-pub const GACHA_PRICE: u64 = 900;
+pub const GACHA_PRICE: u64 = 2_600;
 
 #[cfg(test)]
 mod tests {
@@ -1221,32 +667,6 @@ mod tests {
         for p in Potion::ALL {
             assert_eq!(Potion::parse(p.key()), Some(p));
             assert!(p.price() > 0);
-        }
-    }
-
-    #[test]
-    fn zones_have_valid_content() {
-        let mut ids = HashSet::new();
-        for z in ZONES {
-            assert!(ids.insert(z.id), "дубликат зоны {}", z.id);
-            assert!(!z.mobs.is_empty(), "зона {} без мобов", z.id);
-            assert!(
-                z.boss.level > z.req_level,
-                "босс {} слабее требования",
-                z.id
-            );
-            for m in z.mobs {
-                assert!(m.level > 0 && m.exp > 0 && m.coins > 0);
-            }
-        }
-    }
-
-    #[test]
-    fn zone_levels_are_monotonic() {
-        let mut prev = 0;
-        for z in ZONES {
-            assert!(z.req_level >= prev, "зоны идут не по возрастанию сложности");
-            prev = z.req_level;
         }
     }
 

@@ -18,7 +18,7 @@ use crate::pet::{AbilityInstance, Care, Pet};
 use crate::rng::Rng;
 use crate::shop::Shop;
 
-pub const SAVE_VERSION: u32 = 1;
+pub const SAVE_VERSION: u32 = 2;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).
@@ -131,7 +131,7 @@ pub fn to_save(gs: &GameState) -> String {
 
     for pet in &gs.pets {
         out.push_str(&format!(
-            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             pet.id,
             pet.species,
             clean(&pet.nickname),
@@ -160,6 +160,7 @@ pub fn to_save(gs: &GameState) -> String {
             pet.eggs_hatched,
             pet.total_exp,
             pet.artifact.unwrap_or("-"),
+            pet.variant.map(|e| e.key()).unwrap_or("-"),
         ));
         if !pet.abilities.is_empty() {
             let abil: Vec<String> = pet
@@ -212,6 +213,23 @@ pub fn to_save(gs: &GameState) -> String {
         .map(|b| b.to_string())
         .collect();
     out.push_str(&format!("bosses|{}\n", bosses.join(",")));
+    let rare: Vec<String> = gs
+        .stats
+        .rare_bosses_beaten
+        .iter()
+        .map(|b| b.to_string())
+        .collect();
+    out.push_str(&format!("rare_bosses|{}\n", rare.join(",")));
+    out.push_str(&format!(
+        "event|{}|{}|{}|{}|{}|{}|{}\n",
+        gs.event.map(|e| e.kind as i64).unwrap_or(-1),
+        gs.event.map(|e| e.started).unwrap_or(0),
+        gs.event.map(|e| e.ends).unwrap_or(0),
+        gs.next_event_roll,
+        gs.last_event_kind.map(|k| k as i64).unwrap_or(-1),
+        gs.breeding_ready_at,
+        gs.ritual_ready_at
+    ));
     out.push_str(&format!(
         "shop|{}|{}\n",
         gs.shop.hour_bucket, gs.shop.day_bucket
@@ -271,6 +289,11 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         log: Vec::new(),
         stats: Stats::default(),
         rng: Rng::from_time(),
+        event: None,
+        next_event_roll: now + crate::time::HOUR,
+        last_event_kind: None,
+        breeding_ready_at: 0,
+        ritual_ready_at: 0,
         offline_report: Vec::new(),
     };
 
@@ -414,6 +437,10 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                         pet.artifact = crate::data::artifact(id).map(|a| a.id);
                     }
                 }
+                let variant_key = *parts.get(22).unwrap_or(&"-");
+                if variant_key != "-" {
+                    pet.variant = crate::element::Element::parse(variant_key);
+                }
                 pet.nickname = nickname.clone();
                 pet.abilities.clear();
                 gs.pets.push(pet);
@@ -479,6 +506,33 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                 gs.stats.expeditions = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
                 gs.stats.coins_earned = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
             }
+            "rare_bosses" => {
+                if let Some(list) = parts.get(1) {
+                    gs.stats.rare_bosses_beaten = parse_u64_list(list)
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect();
+                }
+            }
+            "event" => {
+                let kind: i64 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(-1);
+                if kind >= 0 && (kind as usize) < crate::events::EVENTS.len() {
+                    let started: u64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let ends: u64 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if ends > now {
+                        gs.event = Some(crate::events::WorldEvent {
+                            kind: kind as usize,
+                            started,
+                            ends,
+                        });
+                    }
+                }
+                gs.next_event_roll = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(now);
+                let last: i64 = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(-1);
+                gs.last_event_kind = if last >= 0 { Some(last as usize) } else { None };
+                gs.breeding_ready_at = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
+                gs.ritual_ready_at = parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
             "bosses" => {
                 if let Some(list) = parts.get(1) {
                     gs.stats.bosses_beaten = parse_u64_list(list)
@@ -518,6 +572,26 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
     for pet in gs.pets.iter_mut() {
         if pet.abilities.is_empty() {
             pet.refresh_abilities();
+        }
+    }
+
+    // миграция старых сохранений: изменился порядок видов и добавились зоны
+    if version < 2 {
+        const OLD_SPECIES_MAP: [usize; 12] = [0, 4, 8, 12, 16, 20, 23, 26, 29, 32, 35, 38];
+        for pet in gs.pets.iter_mut() {
+            if pet.species < OLD_SPECIES_MAP.len() {
+                pet.species = OLD_SPECIES_MAP[pet.species];
+            }
+        }
+        for egg in gs.eggs.iter_mut() {
+            if egg.species < OLD_SPECIES_MAP.len() {
+                egg.species = OLD_SPECIES_MAP[egg.species];
+            }
+        }
+        for zone in gs.stats.bosses_beaten.iter_mut() {
+            if *zone == 9 {
+                *zone = 14; // старый «Разлом Бездны» переехал в конец списка
+            }
         }
     }
 
@@ -630,7 +704,10 @@ mod tests {
     #[test]
     fn version_is_checked() {
         let gs = sample_game();
-        let text = to_save(&gs).replace("petworld|1", "petworld|99");
+        let text = to_save(&gs).replace(
+            &format!("petworld|{}", SAVE_VERSION),
+            &format!("petworld|{}", SAVE_VERSION + 1),
+        );
         assert!(from_save(&text).is_err());
     }
 
@@ -678,6 +755,33 @@ mod tests {
         let text = "petworld|99\nplayer|Игрок|10\n";
         let err = from_save(text).unwrap_err();
         assert!(err.contains("более новой"), "неожиданная ошибка: {}", err);
+    }
+
+    #[test]
+    fn v1_saves_migrate_species_order() {
+        let mut gs = sample_game();
+        let light = crate::data::species_index("light_lamp").unwrap();
+        gs.pets[0].species = light;
+        gs.pets[0].abilities.clear();
+        gs.pets[0].refresh_abilities();
+        let text = to_save(&gs);
+        let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+        for line in lines.iter_mut() {
+            if line.starts_with("petworld|") {
+                *line = "petworld|1".to_string();
+            }
+            if line.starts_with("pet|") {
+                let mut parts: Vec<String> = line.split('|').map(|p| p.to_string()).collect();
+                parts[2] = "5".to_string(); // старый индекс «Свет»
+                *line = parts.join("|");
+            }
+        }
+        let back = from_save(&lines.join("\n")).unwrap();
+        assert_eq!(
+            back.pets[0].species,
+            crate::data::species_index("light_lamp").unwrap()
+        );
+        assert_eq!(back.pets[0].element(), crate::element::Element::Light);
     }
 
     #[test]

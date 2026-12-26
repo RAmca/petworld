@@ -6,18 +6,24 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
-use crate::battle::Outcome;
-use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE, ZONES};
+use crate::battle::{BattleKind, Outcome};
+use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE};
+use crate::data::ZONES;
+use crate::events::EVENTS;
 use crate::game::{GameState, MAX_EGGS, MAX_PETS, SQUAD_MAX};
 use crate::pet::{exp_needed, stage_name, MAX_LEVEL};
 use crate::save::save_game;
 use crate::time::{fmt_len, now_secs};
 use crate::ui::art;
 use crate::ui::fmt::{
-    bar, bold, c, center, dim, frame, pad_left, pad_right, plural, split_line, truncate_visible,
-    wrap, BLUE, CYAN, DARKGRAY, GOLD, GRAY, GREEN, MAGENTA, ORANGE, PINK, RED, WHITE, YELLOW,
+    bar, bold, c, center, dim, frame, pad_left, pad_right, plural, split_line, strip_ansi,
+    truncate_visible, wrap, BLUE, CYAN, DARKGRAY, GOLD, GRAY, GREEN, MAGENTA, ORANGE, PINK, RED,
+    WHITE, YELLOW,
 };
+use crate::ui::tui::{self, Key, Terminal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -31,18 +37,20 @@ pub enum Screen {
     Shop,
     Incubator,
     Storage,
+    Altar,
+    Branch(u64),
     Help,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BattleMenu {
+pub enum BattleMenu {
     Abilities,
     Switch,
     Items,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShopTab {
+pub enum ShopTab {
     Hourly,
     Daily,
     Sell,
@@ -56,8 +64,37 @@ pub struct App {
     pub save_path: PathBuf,
     pub autosave: bool,
     pub clear_screen: bool,
-    battle_menu: BattleMenu,
-    shop_tab: ShopTab,
+    pub battle_menu: BattleMenu,
+    pub shop_tab: ShopTab,
+    /// Режим «зум» на карточке питомца.
+    pub zoom: bool,
+    /// Кадр анимации: мигание, покачивание, вспышки.
+    pub anim_frame: u64,
+    /// Вспышка после удара в бою.
+    pub flash: u8,
+    /// Первый питомец, выбранный в алтаре для скрещивания.
+    pub breed_a: Option<u64>,
+    /// Включён ли интерактивный режим с мышью.
+    pub tui: bool,
+    /// Буфер ввода для команд с аргументами.
+    pub input: String,
+    /// Режим набора команды.
+    pub input_mode: bool,
+    /// Смещение окна по длинным экранам.
+    pub scroll: usize,
+    /// Кликабельные области последнего кадра.
+    pub last_hotspots: Vec<Hotspot>,
+    /// Всплывающий баннер анимации: (текст, оставшиеся кадры).
+    pub banner: Option<(String, u8)>,
+}
+
+/// Кликабельная область кадра.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hotspot {
+    pub y: usize,
+    pub x0: usize,
+    pub x1: usize,
+    pub cmd: String,
 }
 
 impl App {
@@ -72,6 +109,16 @@ impl App {
             clear_screen: true,
             battle_menu: BattleMenu::Abilities,
             shop_tab: ShopTab::Hourly,
+            zoom: false,
+            anim_frame: 0,
+            flash: 0,
+            breed_a: None,
+            tui: false,
+            input: String::new(),
+            input_mode: false,
+            scroll: 0,
+            last_hotspots: Vec::new(),
+            banner: None,
         }
     }
 
@@ -129,6 +176,7 @@ impl App {
         let width = crate::ui::fmt::width();
         let mut out: Vec<String> = Vec::new();
         out.push(self.header(width));
+        out.extend(self.event_banner(width));
         out.extend(self.body(width));
         if let Some((msg, is_err)) = &self.message {
             out.push(String::new());
@@ -139,7 +187,15 @@ impl App {
         }
         out.push(String::new());
         out.push(self.footer(width));
-        out.join("\n")
+        // гарантия: ни одна строка не вылезает за экран;
+        // многострочные блоки (шапка, подсказки) режем построчно
+        let mut lines = Vec::new();
+        for chunk in out {
+            for line in chunk.split('\n') {
+                lines.push(truncate_visible(line, width));
+            }
+        }
+        lines.join("\n")
     }
 
     fn header(&self, width: usize) -> String {
@@ -180,19 +236,21 @@ impl App {
     fn footer(&self, width: usize) -> String {
         let hints: Vec<&str> = match &self.screen {
             Screen::Main => vec![
-                "1 питомцы · 2 отряд · 3 бой · 4 походы · 5 магазин",
-                "6 инкубатор · 7 склад · 8 помощь · q выход",
+                "[1] питомцы · [2] отряд · [3] бой · [4] походы · [5] магазин",
+                "[6] инкубатор · [7] склад · [8] алтарь · [9] помощь · [q] выход",
             ],
-            Screen::Pets => vec!["1-9 выбрать питомца · b назад · m меню · ? помощь"],
+            Screen::Pets => vec!["цифры 1-9 — выбрать питомца · [b] назад · [m] меню · [?] помощь"],
             Screen::PetDetail(_) => vec![
-                "f кормить · w поить · p играть · t погладить · m помыть · s сон",
-                "g тренировка · y N игрушка · k N реликвия · u N приём",
-                "e эволюция · r имя · c наказать · i N зелье · b назад",
+                "[f] кормить · [w] поить · [p] играть · [t] погладить · [m] помыть",
+                "[s] сон · [g] тренировка · [y] игрушка · [u] приём · [k] реликвия",
+                "[e] эволюция · [r] имя · [c] наказать · [i] зелье · [z] зум · [b] назад",
             ],
             Screen::Squad => {
-                vec!["1-9 вкл/выкл питомца · a N выбрать отряд · c имя создать · b назад"]
+                vec!["цифры — вкл/выкл питомца · [a] отряд · [c] имя отряда · [b] назад"]
             }
-            Screen::Zones => vec!["1-9 бой · w N босс · b назад · m меню"],
+            Screen::Zones => {
+                vec!["[1-9] бой · [w] босс зоны (иногда редкий) · [r] вызвать редкого · [b] назад"]
+            }
             Screen::Battle => {
                 if self
                     .gs
@@ -201,19 +259,26 @@ impl App {
                     .map(|b| b.finished.is_some())
                     .unwrap_or(false)
                 {
-                    vec!["Enter — закончить бой и вернуться"]
+                    vec!["[Enter] — закончить бой и вернуться"]
                 } else {
-                    vec!["1-4 приём · s N смена · i N зелье · f бежать"]
+                    vec!["[1-4] приём · [s] смена питомца · [i] зелье · [f] бежать"]
                 }
             }
             Screen::Expeditions => vec![
-                "n ВИД ДЛИТ ПИТОМЦЫ — отправить (например: n 1 2 1 3)",
-                "1-9 забрать · c N отменить · b назад",
+                "[n] отправить: n ВИД ДЛИТ ПИТОМЦЫ (например n 1 2 1 3)",
+                "цифры — забрать поход · [c] отменить · [b] назад",
             ],
-            Screen::Shop => vec!["1-9 купить · h часовые · d дневные · s N КОЛ продать · b назад"],
-            Screen::Incubator => vec!["1-9 вылупить · u N ускорить · g гача-яйцо · b назад"],
-            Screen::Storage => vec!["b назад · m меню"],
-            Screen::Help => vec!["b назад"],
+            Screen::Shop => {
+                vec!["[1-9] купить · [h] часовые · [d] дневные · [s] продажа · [b] назад"]
+            }
+            Screen::Incubator => vec!["[1-9] вылупить · [u] ускорить · [g] гача-яйцо · [b] назад"],
+            Screen::Storage => vec!["[b] назад · [m] меню"],
+            Screen::Altar => vec![
+                "[b] A B — скрестить · [r] ритуал стихии · цифры — выбрать питомца",
+                "[b] назад · [m] меню",
+            ],
+            Screen::Branch(_) => vec!["[1-3] выбрать стихию прайм-формы · [b] отмена"],
+            Screen::Help => vec!["[b] назад"],
         };
         hints
             .iter()
@@ -234,6 +299,8 @@ impl App {
             Screen::Shop => self.view_shop(width),
             Screen::Incubator => self.view_incubator(width),
             Screen::Storage => self.view_storage(width),
+            Screen::Altar => self.view_altar(width),
+            Screen::Branch(id) => self.view_branch(*id, width),
             Screen::Help => self.view_help(width),
         }
     }
@@ -305,7 +372,7 @@ impl App {
             .copied()
             .or_else(|| gs.pets.first())
             .unwrap();
-        let left = art::block(featured, 26);
+        let left = art::animated_block(featured, 26, self.anim_frame);
         let mut right: Vec<String> = Vec::new();
         let st = featured.stats();
         right.push(format!(
@@ -535,7 +602,15 @@ impl App {
             out.push(c("Питомец не найден.", RED));
             return out;
         };
-        let left = art::block(pet, 28);
+        if self.zoom {
+            out.extend(art::zoom_block(pet, width));
+            out.push(String::new());
+        }
+        let left = if self.zoom {
+            Vec::new()
+        } else {
+            art::animated_block(pet, 28, self.anim_frame)
+        };
         let mut right = Vec::new();
         let st = pet.stats();
         right.push(format!(
@@ -572,7 +647,11 @@ impl App {
         right.push(self.care_row("Чистота", pet.care.hygiene, CYAN));
         right.push(self.care_row("Бодрость", pet.care.vigor, ORANGE));
         right.push(self.care_row("Здоровье", pet.care.health, GREEN));
-        out.extend(columns(&left, &right, 30));
+        if !self.zoom {
+            out.extend(columns(&left, &right, 30));
+        } else {
+            out.extend(right);
+        }
 
         out.push(String::new());
         let relationship = if pet.hate {
@@ -832,33 +911,30 @@ impl App {
         out.push(String::new());
         for (i, zone) in ZONES.iter().enumerate() {
             let locked = gs.squad_avg_level() < zone.req_level as f32;
+            let boss_level = zone.req_level + zone.boss.level_offset;
+            let rare_level = zone.req_level + zone.boss_rare.level_offset;
             let boss_done = gs.stats.bosses_beaten.contains(&i);
+            let rare_done = gs.stats.rare_bosses_beaten.contains(&i);
             let color = if locked {
                 DARKGRAY
             } else {
                 zone.element.color()
+            };
+            let status = if locked {
+                c(format!("нужен ур.{}", zone.req_level), RED)
+            } else if rare_done {
+                c("редкий босс повержен ✓", GOLD)
+            } else if boss_done {
+                c(format!("редкий босс ур.{}", rare_level), ORANGE)
+            } else {
+                c(format!("боссы ур.{} и {}", boss_level, rare_level), YELLOW)
             };
             out.push(format!(
                 "{} {} {} {}",
                 c(format!("[{:>2}]", i + 1), DARKGRAY),
                 pad_right(&c(zone.name, color), 26),
                 pad_right(&c(format!("[{}]", zone.element.symbol()), color), 7),
-                if locked {
-                    c(format!("нужен ур.{}", zone.req_level), RED)
-                } else if boss_done {
-                    c("босс повержен ✓", GREEN)
-                } else if gs.squad_avg_level() < zone.boss.level.saturating_sub(1) as f32 {
-                    c(
-                        format!(
-                            "босс ур.{} (ср. ур.{})",
-                            zone.boss.level,
-                            zone.boss.level - 1
-                        ),
-                        ORANGE,
-                    )
-                } else {
-                    c(format!("босс ур.{} готов", zone.boss.level), YELLOW)
-                }
+                status
             ));
             out.push(format!("     {}", dim(zone.desc)));
         }
@@ -882,7 +958,7 @@ impl App {
         let mut out = Vec::new();
         let title = format!(
             "{} {}",
-            if battle.is_boss { "БОСС" } else { "Бой" },
+            battle.kind.label(),
             c(battle.zone().name, battle.zone().element.color())
         );
         out.push(split_line(
@@ -894,6 +970,11 @@ impl App {
 
         for enemy in &battle.enemies {
             let alive = enemy.alive();
+            let flash = if self.flash > 0 {
+                c(" ✷", YELLOW)
+            } else {
+                String::new()
+            };
             let hp_color = if enemy.hp as f32 / enemy.max_hp as f32 > 0.5 {
                 GREEN
             } else if enemy.hp as f32 / enemy.max_hp as f32 > 0.22 {
@@ -910,7 +991,7 @@ impl App {
                 },
                 pad_right(
                     &c(
-                        &enemy.name,
+                        format!("{}{}", enemy.name, flash),
                         if alive {
                             enemy.element.color()
                         } else {
@@ -1310,7 +1391,7 @@ impl App {
             out.push(format!(
                 "     {}",
                 dim(format!(
-                    "редкость: {} · прогресс {:.0}%",
+                    "градация: {} · прогресс {:.0}% · внутри — кто угодно",
                     egg.rarity.name(),
                     egg.progress(now) * 100.0
                 ))
@@ -1449,9 +1530,14 @@ impl App {
             "   в рассвете сил → прайм-форма. Каждая даёт новый приём.",
             "7. Ненависть. Если плохо заботиться и наказывать питомца, он уйдёт в",
             "   тёмную ветку: другие имена, приёмы и добыча, но своеволие в бою.",
-            "8. Магазин. Часовые и дневные товары, а также скупка ресурсов.",
+            "8. События. Иногда мир устраивает дождь, полнолуние или жару.",
+            "   Стихии события бьют сильнее, получают больше опыта, быстрее",
+            "   восстанавливают энергию, а яйца чаще дают их питомцев.",
+            "9. Алтарь. Скрещивание двух взрослых питомцев даёт яйцо, а ритуал",
+            "   стихии вызывает событие нужной стихии на 25 минут.",
+            "10. Магазин. Часовые и дневные товары, а также скупка ресурсов.",
             "   Цены на скупку тоже меняются каждый час и день.",
-            "9. Реликвии. Редкие находки из руин и трофеи боссов. Надеваются на",
+            "11. Реликвии. Редкие находки из руин и трофеи боссов. Надеваются на",
             "   питомца (по одной), дают проценты к характеристикам и криту.",
             "   Это и есть билдостроение: стихия + приёмы + реликвия + отряд.",
             "",
@@ -1508,6 +1594,8 @@ impl App {
             Screen::Shop => self.handle_shop(cmd, &tokens),
             Screen::Incubator => self.handle_incubator(cmd, &tokens),
             Screen::Storage => self.handle_storage(cmd, &tokens),
+            Screen::Altar => self.handle_altar(cmd, &tokens),
+            Screen::Branch(id) => self.handle_branch(id, cmd, &tokens),
             Screen::Battle => {}
             Screen::Help => {
                 if cmd == "b" {
@@ -1529,9 +1617,10 @@ impl App {
             }
             "6" => self.screen = Screen::Incubator,
             "7" => self.screen = Screen::Storage,
-            "8" => self.screen = Screen::Help,
+            "8" => self.screen = Screen::Altar,
+            "9" => self.screen = Screen::Help,
             "b" | "" => {}
-            _ => self.err("Неизвестная команда. Нажмите 8 для помощи.".to_string()),
+            _ => self.err("Неизвестная команда. Нажмите 9 для помощи.".to_string()),
         }
     }
 
@@ -1739,16 +1828,27 @@ impl App {
                     .and_then(|v| v.parse::<usize>().ok())
                     .and_then(|v| v.checked_sub(1))
                 {
-                    self.start_battle(n, true);
+                    self.start_battle(n, BattleKind::Boss);
                 } else {
                     self.err("Использование: w НОМЕР_ЗОНЫ".to_string());
+                }
+            }
+            "r" => {
+                if let Some(n) = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .and_then(|v| v.checked_sub(1))
+                {
+                    self.start_battle(n, BattleKind::RareBoss);
+                } else {
+                    self.err("Использование: r НОМЕР_ЗОНЫ".to_string());
                 }
             }
             "b" => self.screen = Screen::Main,
             _ => {
                 if let Ok(n) = cmd.parse::<usize>() {
                     match n.checked_sub(1) {
-                        Some(z) => self.start_battle(z, false),
+                        Some(z) => self.start_battle(z, crate::battle::BattleKind::Mobs),
                         None => self.err("Нет такой зоны.".to_string()),
                     }
                 } else {
@@ -1758,12 +1858,12 @@ impl App {
         }
     }
 
-    fn start_battle(&mut self, zone_idx: usize, boss: bool) {
+    fn start_battle(&mut self, zone_idx: usize, kind: crate::battle::BattleKind) {
         if zone_idx >= ZONES.len() {
             self.err("Нет такой зоны.".to_string());
             return;
         }
-        match self.gs.start_battle(zone_idx, boss, now_secs()) {
+        match self.gs.start_battle(zone_idx, kind, now_secs()) {
             Ok(_) => {
                 self.screen = Screen::Battle;
                 self.battle_menu = BattleMenu::Abilities;
@@ -2081,8 +2181,550 @@ impl App {
             frames.push(("Походы".to_string(), app.render()));
             app.screen = Screen::Incubator;
             frames.push(("Инкубатор".to_string(), app.render()));
+            app.screen = Screen::Altar;
+            frames.push(("Алтарь".to_string(), app.render()));
+            if let Some(pet) = gs
+                .pets
+                .iter()
+                .find(|p| p.stage == 4 && !p.species().branches.is_empty())
+            {
+                app.screen = Screen::Branch(pet.id);
+                frames.push(("Светлая ветка".to_string(), app.render()));
+            }
         }
         frames
+    }
+
+    // ------------------------------------------------------- интерактив ---
+
+    /// Запуск с мышью и мгновенными клавишами. Если терминал не подходит,
+    /// откатывается к построчному вводу.
+    pub fn run_tui(&mut self) -> io::Result<()> {
+        let Some(mut term) = Terminal::enter(true) else {
+            return self.run();
+        };
+        self.tui = true;
+        let (rows, cols) = Terminal::size();
+        std::env::set_var("COLUMNS", cols.to_string());
+        std::env::set_var("LINES", rows.to_string());
+        let rx = tui::spawn_reader();
+        let mut parser = tui::Parser::new();
+        let mut last_save = Instant::now();
+        loop {
+            let now = now_secs();
+            self.gs.tick(now);
+            if self.autosave && last_save.elapsed().as_secs() >= 5 {
+                let _ = save_game(&self.gs, &self.save_path);
+                last_save = Instant::now();
+            }
+            self.draw_tui(rows, cols);
+            if !self.running {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(170)) {
+                Ok(bytes) if bytes.is_empty() => {
+                    self.running = false;
+                    break;
+                }
+                Ok(bytes) => {
+                    for ev in parser.feed(&bytes) {
+                        self.on_event(ev);
+                    }
+                    self.anim_frame = self.anim_frame.wrapping_add(1);
+                    self.flash = self.flash.saturating_sub(1);
+                    if !self.running {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.anim_frame = self.anim_frame.wrapping_add(1);
+                    self.flash = self.flash.saturating_sub(1);
+                    if let Some((_, left)) = &mut self.banner {
+                        *left = left.saturating_sub(1);
+                        if *left == 0 {
+                            self.banner = None;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.running = false;
+                    break;
+                }
+            }
+        }
+        term.leave();
+        let _ = save_game(&self.gs, &self.save_path);
+        Ok(())
+    }
+
+    fn draw_tui(&mut self, rows: usize, cols: usize) {
+        let _ = cols;
+        let text = self.render();
+        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+        let hotspots = hotspots_for(&self.screen, &lines);
+        let max = rows.saturating_sub(2).max(6);
+        let max_scroll = lines.len().saturating_sub(max);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+        let start = self.scroll;
+        let end = (start + max).min(lines.len());
+        let mut out = String::new();
+        out.push_str("\x1b[H");
+        for line in &lines[start..end] {
+            out.push_str("\x1b[K");
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        for _ in end - start..max {
+            out.push_str("\x1b[K\r\n");
+        }
+        out.push_str("\x1b[K");
+        if let Some(banner) = &self.banner {
+            out.push_str(&c(banner.0.as_str(), GOLD));
+        } else {
+            out.push_str(&format!(
+                "{} {}{}",
+                c("›", CYAN),
+                self.input,
+                if self.input_mode {
+                    c("▏", CYAN)
+                } else {
+                    String::new()
+                }
+            ));
+            out.push_str(&format!(
+                "   {}",
+                dim("Enter — выполнить · Esc — сброс · клик мышью · q — выход")
+            ));
+        }
+        out.push_str("\x1b[J");
+        tui::draw(&out);
+        self.last_hotspots = hotspots
+            .into_iter()
+            .filter(|h| h.y >= start && h.y < end)
+            .map(|mut h| {
+                h.y -= start;
+                h
+            })
+            .collect();
+    }
+
+    fn on_event(&mut self, ev: tui::Event) {
+        match ev {
+            tui::Event::Key(Key::Char(ch)) => self.key_char(ch),
+            tui::Event::Key(Key::Enter) => self.submit_input(),
+            tui::Event::Key(Key::Esc) => {
+                if !self.input.is_empty() {
+                    self.input.clear();
+                    self.input_mode = false;
+                } else if !matches!(self.screen, Screen::Main | Screen::Battle) {
+                    self.dispatch("b");
+                } else if matches!(self.screen, Screen::Battle) {
+                    self.dispatch("");
+                }
+            }
+            tui::Event::Key(Key::Backspace) => {
+                self.input.pop();
+                if self.input.is_empty() {
+                    self.input_mode = false;
+                }
+            }
+            tui::Event::Key(Key::Tab) => self.dispatch("m"),
+            tui::Event::Key(Key::Up) => self.scroll = self.scroll.saturating_sub(2),
+            tui::Event::Key(Key::Down) => self.scroll += 2,
+            tui::Event::Key(Key::PageUp) => self.scroll = self.scroll.saturating_sub(10),
+            tui::Event::Key(Key::PageDown) => self.scroll += 10,
+            tui::Event::Scroll(d) => {
+                if d < 0 {
+                    self.scroll = self.scroll.saturating_sub(1);
+                } else {
+                    self.scroll += 1;
+                }
+            }
+            tui::Event::Click(x, y) => self.click_at(x, y),
+            tui::Event::Eof => self.running = false,
+            _ => {}
+        }
+    }
+
+    fn key_char(&mut self, ch: char) {
+        if self.input_mode {
+            if !ch.is_control() {
+                self.input.push(ch);
+            }
+            return;
+        }
+        if ch == 'q' && matches!(self.screen, Screen::Main) {
+            self.running = false;
+            return;
+        }
+        if ch.is_ascii_digit() || self.is_instant(ch) {
+            self.dispatch(&ch.to_string());
+        } else if ch.is_alphabetic() {
+            self.input = format!("{} ", ch);
+            self.input_mode = true;
+        }
+    }
+
+    fn is_instant(&self, ch: char) -> bool {
+        match &self.screen {
+            Screen::Main => "qb?m".contains(ch),
+            Screen::Pets => "bmz?".contains(ch),
+            Screen::PetDetail(_) => "fwptmscegzb".contains(ch),
+            Screen::Squad => "bm".contains(ch),
+            Screen::Zones => "bm".contains(ch),
+            Screen::Battle => "fb".contains(ch),
+            Screen::Expeditions => "b".contains(ch),
+            Screen::Shop => "hdsb".contains(ch),
+            Screen::Incubator => "gb".contains(ch),
+            Screen::Storage => "bm".contains(ch),
+            Screen::Altar => "bm".contains(ch),
+            Screen::Branch(_) => "b".contains(ch),
+            Screen::Help => "b".contains(ch),
+        }
+    }
+
+    fn submit_input(&mut self) {
+        let cmd = self.input.trim().to_string();
+        self.input.clear();
+        self.input_mode = false;
+        if cmd.is_empty() {
+            if matches!(self.screen, Screen::Battle) {
+                self.dispatch("");
+            }
+            return;
+        }
+        self.dispatch(&cmd);
+    }
+
+    fn dispatch(&mut self, cmd: &str) {
+        self.handle(cmd);
+        self.scroll = 0;
+        self.anim_frame = self.anim_frame.wrapping_add(1);
+        self.flash = self.flash.saturating_sub(1);
+        if self.autosave {
+            let _ = save_game(&self.gs, &self.save_path);
+        }
+    }
+
+    fn click_at(&mut self, x: u16, y: u16) {
+        let row = y.saturating_sub(1) as usize;
+        let col = x as usize;
+        let hit = self
+            .last_hotspots
+            .iter()
+            .find(|h| h.y == row && col >= h.x0 && col <= h.x1)
+            .map(|h| h.cmd.clone());
+        if let Some(cmd) = hit {
+            if cmd.ends_with(' ') {
+                self.input = cmd;
+                self.input_mode = true;
+            } else {
+                self.dispatch(&cmd);
+            }
+        }
+    }
+
+    fn event_banner(&self, width: usize) -> Vec<String> {
+        let now = now_secs();
+        match self.gs.event {
+            Some(ev) if ev.is_active(now) => {
+                let def = ev.def();
+                let elements: Vec<String> = def
+                    .elements
+                    .iter()
+                    .map(|e| c(e.name(), e.color()))
+                    .collect();
+                let line = format!(
+                    "{} {} · {} · {}: урон ×{:.2}, опыт ×{:.1}, энергия +{}",
+                    c("☁", CYAN),
+                    c(def.name, CYAN),
+                    c(fmt_len(ev.remaining(now)), GRAY),
+                    elements.join(", "),
+                    crate::events::DMG_BONUS,
+                    crate::events::XP_BONUS,
+                    crate::events::ENERGY_BONUS
+                );
+                vec![truncate_visible(&line, width)]
+            }
+            _ => {
+                let wait = self.gs.next_event_roll.saturating_sub(now);
+                let line = format!(
+                    "{} {}",
+                    c("☀", GRAY),
+                    dim(if wait > 0 {
+                        format!("мир спокоен · событие возможно через {}", fmt_len(wait))
+                    } else {
+                        "мир спокоен · событие может начаться в любой момент".to_string()
+                    })
+                );
+                vec![truncate_visible(&line, width)]
+            }
+        }
+    }
+
+    fn view_altar(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let now = now_secs();
+        let mut out = Vec::new();
+        out.push(section("Алтарь", width));
+
+        out.push(section("Скрещивание", width));
+        out.push(
+            "Двое питомцев стадии «в рассвете сил» дают яйцо. Вид унаследует их стихии."
+                .to_string(),
+        );
+        let ready = if now >= gs.breeding_ready_at {
+            c("готов", GREEN)
+        } else {
+            c(
+                format!("через {}", fmt_len(gs.breeding_ready_at - now)),
+                YELLOW,
+            )
+        };
+        out.push(format!(
+            "{} {}   {} {}   {} {}   {} {}",
+            c("Стоимость:", GRAY),
+            c("8 ✧ + 5 ✦", MAGENTA),
+            c("Алтарь:", GRAY),
+            ready,
+            c("Кристаллы:", GRAY),
+            gs.player.inventory.count(Resource::Crystal),
+            c("Эссенция:", GRAY),
+            gs.player.inventory.count(Resource::Essence)
+        ));
+        out.push(String::new());
+        for (i, pet) in gs.pets.iter().enumerate() {
+            let stage_ok = pet.stage >= 4;
+            let selected = self.breed_a == Some(pet.id);
+            let mark = if selected {
+                c("[выбран]", GOLD)
+            } else if stage_ok {
+                c("[ готов ]", GREEN)
+            } else {
+                c("[ юн ]", DARKGRAY)
+            };
+            out.push(format!(
+                "{} {} {} {}",
+                c(format!("[{}]", i + 1), DARKGRAY),
+                mark,
+                pad_right(&c(pet.display_name(), pet.element().color()), 20),
+                dim(format!(
+                    "ур.{} · {} · {}",
+                    pet.level,
+                    stage_name(pet.stage),
+                    pet.element().name()
+                ))
+            ));
+        }
+        if let Some(a) = self.breed_a {
+            if let Some(p) = gs.pet(a) {
+                out.push(dim(format!(
+                    "Выбран {}: нажмите номер второго питомца — или тот же номер, чтобы снять выбор.",
+                    p.display_name()
+                )));
+            }
+        }
+
+        out.push(String::new());
+        out.push(section("Ритуал стихии", width));
+        out.push(format!(
+            "{} {}   {} {}   {} {}",
+            c("Стоимость:", GRAY),
+            c("6 ✧ + 4 ✦ + 300 ¤", MAGENTA),
+            c("Алтарь:", GRAY),
+            if now >= gs.ritual_ready_at {
+                c("готов", GREEN)
+            } else {
+                c(
+                    format!("через {}", fmt_len(gs.ritual_ready_at - now)),
+                    YELLOW,
+                )
+            },
+            c("Активное событие:", GRAY),
+            match gs.event {
+                Some(ev) if ev.is_active(now) => c(ev.def().name, CYAN),
+                _ => dim("нет"),
+            }
+        ));
+        out.push(String::new());
+        for (i, ev) in EVENTS.iter().enumerate() {
+            let elements: Vec<String> =
+                ev.elements.iter().map(|e| c(e.name(), e.color())).collect();
+            let line = format!(
+                "{} {} {}",
+                c(format!("[{}]", i + 1), DARKGRAY),
+                pad_right(&c(ev.name, CYAN), 22),
+                dim(format!("{} — {}", elements.join(" + "), ev.desc))
+            );
+            out.push(truncate_visible(&line, width));
+        }
+        out
+    }
+
+    fn view_branch(&self, pet_id: u64, width: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(pet) = self.gs.pet(pet_id) else {
+            out.push(c("Питомец не найден.", RED));
+            return out;
+        };
+        out.push(section("Светлая ветка", width));
+        out.push(c(
+            "Легендарный питомец на пороге прайм-формы может сменить стихию!",
+            GOLD,
+        ));
+        out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            c("Питомец:", GRAY),
+            c(pet.display_name(), pet.element().color())
+        ));
+        out.push(format!(
+            "{} {} · {} · ур. {}",
+            c("Вид:", GRAY),
+            pet.species_name(),
+            c(pet.species().rarity.name(), pet.species().rarity.color()),
+            pet.level
+        ));
+        out.push(String::new());
+        let options = self.gs.branch_options(pet_id);
+        for (i, el) in options.iter().enumerate() {
+            let abilities: Vec<&str> = crate::data::abilities::ABILITIES
+                .iter()
+                .filter(|a| a.element == *el && !a.hate_only)
+                .map(|a| a.name)
+                .collect();
+            out.push(format!(
+                "{} {} {}",
+                c(format!("[{}]", i + 1), DARKGRAY),
+                pad_right(&c(el.name(), el.color()), 18),
+                dim(format!("приёмы: {}", abilities.join(", ")))
+            ));
+        }
+        out.push(String::new());
+        let (cr, es) = pet.evolution_cost();
+        let mut cost = Vec::new();
+        if cr > 0 {
+            cost.push(plural(cr as u64, "кристалл", "кристалла", "кристаллов"));
+        }
+        if es > 0 {
+            cost.push(plural(es as u64, "эссенция", "эссенции", "эссенции"));
+        }
+        out.push(format!(
+            "{} {}",
+            c("Стоимость эволюции:", GRAY),
+            if cost.is_empty() {
+                "ничего".to_string()
+            } else {
+                cost.join(" и ")
+            }
+        ));
+        out.push(String::new());
+        out.push(dim(
+            "Выбор окончательный: стихия прайм-формы останется такой навсегда.",
+        ));
+        out
+    }
+
+    fn handle_altar(&mut self, cmd: &str, tokens: &[String]) {
+        let now = now_secs();
+        match cmd {
+            "b" => {
+                if tokens.len() >= 3 {
+                    let a = tokens[1]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|v| v.checked_sub(1));
+                    let b = tokens[2]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|v| v.checked_sub(1));
+                    if let (Some(a), Some(b)) = (a, b) {
+                        let ids: Vec<u64> = self.gs.pets.iter().map(|p| p.id).collect();
+                        if let (Some(&pa), Some(&pb)) = (ids.get(a), ids.get(b)) {
+                            let r = self.gs.breed(pa, pb, now);
+                            self.breed_a = None;
+                            self.report(r);
+                            return;
+                        }
+                    }
+                    self.err("Использование: b НОМЕР_1 НОМЕР_2".to_string());
+                } else {
+                    self.screen = Screen::Main;
+                }
+            }
+            "r" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0 || n > EVENTS.len() {
+                    self.err("Использование: r НОМЕР_СОБЫТИЯ".to_string());
+                    return;
+                }
+                let element = EVENTS[n - 1].elements[0];
+                let r = self.gs.summon_event(element, now);
+                self.report(r);
+            }
+            _ => {
+                if let Ok(n) = cmd.parse::<usize>() {
+                    let ids: Vec<u64> = self.gs.pets.iter().map(|p| p.id).collect();
+                    let Some(&id) = ids.get(n.saturating_sub(1)) else {
+                        self.err("Нет питомца с таким номером.".to_string());
+                        return;
+                    };
+                    match self.breed_a {
+                        None => {
+                            self.breed_a = Some(id);
+                            let name = self
+                                .gs
+                                .pet(id)
+                                .map(|p| p.display_name().to_string())
+                                .unwrap_or_default();
+                            self.message =
+                                Some((format!("Выбран {}. Теперь второй питомец.", name), false));
+                        }
+                        Some(a) if a == id => {
+                            self.breed_a = None;
+                            self.message = Some(("Выбор снят.".to_string(), false));
+                        }
+                        Some(a) => {
+                            let r = self.gs.breed(a, id, now);
+                            self.breed_a = None;
+                            self.report(r);
+                        }
+                    }
+                } else {
+                    self.err("1-9 выбрать питомца · b A B скрестить · r N ритуал".to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_branch(&mut self, pet_id: u64, cmd: &str, _tokens: &[String]) {
+        match cmd {
+            "b" => self.screen = Screen::PetDetail(pet_id),
+            _ => {
+                if let Ok(n) = cmd.parse::<usize>() {
+                    let options = self.gs.branch_options(pet_id);
+                    if n == 0 || n > options.len() {
+                        self.err("Нет такого варианта.".to_string());
+                        return;
+                    }
+                    let element = options[n - 1];
+                    let r = self.gs.evolve_pet_with(pet_id, Some(element));
+                    if r.is_ok() {
+                        self.banner = Some(("✦ СВЕТЛАЯ ВЕТКА ✦".to_string(), 6));
+                        self.flash = 3;
+                        self.screen = Screen::PetDetail(pet_id);
+                    }
+                    self.report(r);
+                } else {
+                    self.err("Введите номер стихии или b для отмены.".to_string());
+                }
+            }
+        }
     }
 }
 
@@ -2147,4 +2789,129 @@ fn artifact_bonus_line(art: &crate::data::Artifact) -> String {
         parts.push(format!("крит {:+.0}%", art.crit));
     }
     format!("[{}]", parts.join(", "))
+}
+
+/// Найти кликабельные области в готовом кадре.
+///
+/// Ищем `[1]`, `[+]`, `[h]` и подобные метки: по ним удобно и мышью, и с
+/// клавиатуры. Строки вида `u1 приём` тоже кликабельны.
+fn needs_argument(screen: &Screen, cmd: &str) -> bool {
+    if cmd.chars().count() != 1 {
+        return false;
+    }
+    let letter = cmd.chars().next().unwrap();
+    match screen {
+        Screen::PetDetail(_) => "yukir".contains(letter),
+        Screen::Squad => "ac".contains(letter),
+        Screen::Zones => "wr".contains(letter),
+        Screen::Battle => "si".contains(letter),
+        Screen::Expeditions => "nc".contains(letter),
+        Screen::Shop => letter == 's',
+        Screen::Altar => letter == 'r',
+        _ => false,
+    }
+}
+
+pub fn hotspots_for(screen: &Screen, lines: &[String]) -> Vec<Hotspot> {
+    let mut out: Vec<Hotspot> = Vec::new();
+    for (y, raw) in lines.iter().enumerate() {
+        let plain = strip_ansi(raw);
+        let chars: Vec<char> = plain.chars().collect();
+        let mut push = |x0: usize, x1: usize, cmd: String| {
+            if !cmd.is_empty() {
+                out.push(Hotspot { y, x0, x1, cmd });
+            }
+        };
+
+        // метка в начале строки: [1], [ 1], [+], [h]
+        let mut i = 0;
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        if i + 1 < chars.len() && chars[i] == '[' {
+            if let Some(rel) = chars[i + 1..].iter().position(|c| *c == ']') {
+                let token: Vec<char> = chars[i + 1..i + 1 + rel].to_vec();
+                if !token.is_empty()
+                    && token
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == ' ')
+                {
+                    let cmd: String = token.iter().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    let mut cmd = if cmd == "+" { String::new() } else { cmd };
+                    if needs_argument(screen, &cmd) {
+                        cmd.push(' ');
+                    }
+                    push(i + 1, i + 2 + rel, cmd);
+                }
+            }
+        }
+
+        // любые метки вида [x] внутри строки (вкладки магазина и т.п.)
+        let mut j = 0;
+        while j + 2 < chars.len() {
+            if chars[j] == '[' && chars[j + 2] == ']' && chars[j + 1].is_ascii_alphanumeric() {
+                let mut cmd = chars[j + 1].to_string();
+                if needs_argument(screen, &cmd) {
+                    cmd.push(' ');
+                }
+                push(j + 1, j + 3, cmd);
+                j += 3;
+            } else {
+                j += 1;
+            }
+        }
+
+        // строки действий: u1, y2, i3, k1 (в начале или через пробел)
+        for j in 0..chars.len().saturating_sub(1) {
+            let starts_token = j == 0 || chars[j - 1] == ' ';
+            if starts_token && "uyik".contains(chars[j]) && chars[j + 1].is_ascii_digit() {
+                push(j + 1, j + 3, format!("{} {}", chars[j], chars[j + 1]));
+            }
+        }
+    }
+    out.sort_by_key(|h| (h.y, h.x0));
+    out.dedup_by(|a, b| a.y == b.y && a.x0 == b.x0 && a.cmd == b.cmd);
+    let _ = screen;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_menu_hotspots() {
+        let lines = vec![
+            "[1] Питомцы   [2] Отряд".to_string(),
+            "  [h] часовые   [d] дневные".to_string(),
+            "  u1 Искорка  y2 Мячик".to_string(),
+        ];
+        let hot = hotspots_for(&Screen::Main, &lines);
+        assert!(hot.iter().any(|h| h.cmd == "1" && h.y == 0));
+        assert!(hot.iter().any(|h| h.cmd == "2" && h.y == 0));
+        assert!(hot.iter().any(|h| h.cmd == "h" && h.y == 1));
+        assert!(hot.iter().any(|h| h.cmd == "d" && h.y == 1));
+        assert!(hot.iter().any(|h| h.cmd == "u 1" && h.y == 2));
+        assert!(hot.iter().any(|h| h.cmd == "y 2" && h.y == 2));
+    }
+
+    #[test]
+    fn ignores_plain_text_and_ansi() {
+        let lines = vec![
+            format!("{}[b] назад{}", crate::ui::fmt::CYAN, crate::ui::fmt::RESET),
+            "обычная строка без кнопок".to_string(),
+        ];
+        let hot = hotspots_for(&Screen::Help, &lines);
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].cmd, "b");
+        assert_eq!(hot[0].x0, 1);
+    }
+
+    #[test]
+    fn click_region_covers_the_label() {
+        let lines = vec!["[12] Дальняя зона".to_string()];
+        let hot = hotspots_for(&Screen::Zones, &lines);
+        let h = hot.iter().find(|h| h.cmd == "12").unwrap();
+        assert_eq!((h.x0, h.x1), (1, 4));
+    }
 }

@@ -4,9 +4,10 @@
 //! при отправке. Благодаря этому награду можно посчитать в момент возврата,
 //! даже если игра была закрыта.
 
-use crate::battle::roll_rarity;
+use crate::battle::roll_egg_grade;
 use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS};
 use crate::data::species::Rarity;
+use crate::events::EventBonus;
 use crate::pet::Pet;
 use crate::rng::Rng;
 
@@ -69,7 +70,7 @@ impl Expedition {
     }
 
     /// Посчитать исход похода.
-    pub fn resolve(&self, pets: &[&Pet]) -> ExpeditionOutcome {
+    pub fn resolve(&self, pets: &[&Pet], event: EventBonus) -> ExpeditionOutcome {
         let mut rng = Rng::new(self.seed);
         let kind = self.kind();
         let mult = self.duration_mult();
@@ -94,7 +95,12 @@ impl Expedition {
         let stage_bonus = 1.0 + stage_sum as f32 * 0.05;
         let elem_bonus = 1.0 + 0.20 * element_match.min(2) as f32;
         let hate_penalty = 1.0 - 0.15 * (hate_count as f32 / n);
-        let scale = mult * stage_bonus * elem_bonus * hate_penalty;
+        let event_boost = if event.active && pets.iter().any(|p| event.boosts(p.element())) {
+            event.expedition
+        } else {
+            1.0
+        };
+        let scale = mult * stage_bonus * elem_bonus * hate_penalty * event_boost;
 
         // --- основная добыча ---
         match kind.focus {
@@ -198,14 +204,15 @@ impl Expedition {
         }
 
         // --- яйцо ---
+        // яйца — большая редкость: даже дальняя разведка даёт единицы процентов
         let egg_base = match kind.focus {
-            crate::data::items::Focus::Eggs => 5.0,
-            crate::data::items::Focus::Rare => 1.5,
-            _ => 0.3,
+            crate::data::items::Focus::Eggs => 1.1,
+            crate::data::items::Focus::Rare => 0.5,
+            _ => 0.12,
         };
-        let egg_chance = (egg_base * mult * (1.0 + stage_sum as f32 * 0.02)).min(35.0);
+        let egg_chance = (egg_base * mult * (1.0 + stage_sum as f32 * 0.02)).min(12.0);
         if rng.chance(egg_chance) {
-            out.egg = Some(roll_rarity(&mut rng, 0.8));
+            out.egg = Some(roll_egg_grade(&mut rng, 0.8));
         }
 
         // --- редкая реликвия ---
@@ -247,6 +254,10 @@ impl Expedition {
             "Поход «{}» завершён: +{} монет, +{} опыта каждому.",
             kind.name, out.coins, out.exp
         ));
+        if event_boost > 1.0 {
+            out.lines
+                .push(format!("Событие помогло: добыча ×{:.1}.", event_boost));
+        }
         out
     }
 }
@@ -298,8 +309,8 @@ mod tests {
         let pets = make_pets(3, 10, 3);
         let refs: Vec<&Pet> = pets.iter().collect();
         let e = expedition(0, 1, vec![0, 1, 2]);
-        let a = e.resolve(&refs);
-        let b = e.resolve(&refs);
+        let a = e.resolve(&refs, EventBonus::default());
+        let b = e.resolve(&refs, EventBonus::default());
         assert_eq!(a.loot, b.loot);
         assert_eq!(a.coins, b.coins);
         assert_eq!(a.exp, b.exp);
@@ -309,8 +320,8 @@ mod tests {
     fn longer_runs_give_more() {
         let pets = make_pets(3, 10, 3);
         let refs: Vec<&Pet> = pets.iter().collect();
-        let short = expedition(0, 0, vec![0, 1, 2]).resolve(&refs);
-        let long = expedition(0, 2, vec![0, 1, 2]).resolve(&refs);
+        let short = expedition(0, 0, vec![0, 1, 2]).resolve(&refs, EventBonus::default());
+        let long = expedition(0, 2, vec![0, 1, 2]).resolve(&refs, EventBonus::default());
         let sum = |o: &ExpeditionOutcome| o.loot.iter().map(|(_, n)| n).sum::<u32>();
         assert!(sum(&long) > sum(&short));
     }
@@ -327,7 +338,7 @@ mod tests {
             p.refresh_abilities();
         }
         let refs: Vec<&Pet> = pets.iter().collect();
-        let matched = expedition(0, 1, vec![0, 1, 2]).resolve(&refs);
+        let matched = expedition(0, 1, vec![0, 1, 2]).resolve(&refs, EventBonus::default());
 
         let mut others = make_pets(3, 12, 3);
         for p in others.iter_mut() {
@@ -338,7 +349,7 @@ mod tests {
             p.refresh_abilities();
         }
         let refs2: Vec<&Pet> = others.iter().collect();
-        let mismatched = expedition(0, 1, vec![0, 1, 2]).resolve(&refs2);
+        let mismatched = expedition(0, 1, vec![0, 1, 2]).resolve(&refs2, EventBonus::default());
         let sum = |o: &ExpeditionOutcome| o.loot.iter().map(|(_, n)| n).sum::<u32>();
         assert!(sum(&matched) > sum(&mismatched));
     }
@@ -351,7 +362,7 @@ mod tests {
         for seed in 0..400 {
             let mut e = expedition(4, 2, vec![0, 1, 2]);
             e.seed = seed;
-            if e.resolve(&refs).egg.is_some() {
+            if e.resolve(&refs, EventBonus::default()).egg.is_some() {
                 found += 1;
             }
         }
@@ -375,7 +386,7 @@ mod tests {
             p.hate_meter = 80.0;
         }
         let refs: Vec<&Pet> = pets.iter().collect();
-        let out = expedition(0, 1, vec![0, 1]).resolve(&refs);
+        let out = expedition(0, 1, vec![0, 1]).resolve(&refs, EventBonus::default());
         assert!(!out.hate_up.is_empty());
         assert!(out.lines.iter().any(|l| l.contains("Ненавидящие")));
     }

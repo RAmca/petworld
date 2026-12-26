@@ -13,3 +13,7 @@ tmp_test/
 .idea/
 .vscode/
 *.swp
+
+# временные файлы pty-тестов
+/pty_save/
+/smoke_save/

@@ -1,15 +1,18 @@
 //! Яйца (гача) и инкубатор.
 //!
-//! Яйцо — это «слепая» коробка: при покупке/находке сразу известно только его
-//! качество, а вид питомца и индивидуальные значения открываются при вылуплении.
+//! Яйцо — это «слепая» коробка и большая редкость. Заранее известно только его
+//! качество; вид питомца и индивидуальные значения открываются при вылуплении.
+//! Даже обычное яйцо может дать легендарного питомца — просто шанс крошечный.
 
 use crate::data::species::{self, Rarity};
+use crate::element::Element;
 use crate::pet::Pet;
 use crate::rng::Rng;
 
 #[derive(Clone, Debug)]
 pub struct Egg {
     pub id: u64,
+    /// Градация яйца: обычное / редкое / древнее / звёздное.
     pub rarity: Rarity,
     pub species: usize,
     pub ivs: [u8; 4],
@@ -19,20 +22,23 @@ pub struct Egg {
 }
 
 impl Egg {
-    pub fn new(id: u64, rarity: Rarity, rng: &mut Rng, now: u64) -> Egg {
-        let pool = species::of_rarity(rarity);
-        let species_idx = if pool.is_empty() {
-            rng.pick_index(species::SPECIES.len())
-        } else {
-            let pick = rng.pick(&pool);
-            species::species_index(pick.id).unwrap_or(0)
-        };
-        let cap = rarity.iv_cap();
+    /// Создать яйцо: вид выбирается из всех видов с учётом их собственной
+    /// редкости, качества яйца и текущего события (favored/bias).
+    pub fn new(
+        id: u64,
+        grade: Rarity,
+        rng: &mut Rng,
+        now: u64,
+        favored: &[Element],
+        bias: f32,
+    ) -> Egg {
+        let species_idx = species::roll_species(rng, grade, favored, bias);
+        let cap = grade.iv_cap();
         let mut ivs = [0u8; 4];
         for v in ivs.iter_mut() {
             *v = rng.range(0, cap as i64) as u8;
         }
-        let shiny = rng.chance(2.5);
+        let shiny = rng.chance(2.0);
         if shiny {
             for v in ivs.iter_mut() {
                 *v = (*v + 1).min(10);
@@ -40,13 +46,18 @@ impl Egg {
         }
         Egg {
             id,
-            rarity,
+            rarity: grade,
             species: species_idx,
             ivs,
             shiny,
             laid_at: now,
-            ready_at: now + rarity.hatch_minutes() * 60,
+            ready_at: now + grade.hatch_minutes() * 60,
         }
+    }
+
+    /// Яйцо без учёта событий.
+    pub fn wild(id: u64, grade: Rarity, rng: &mut Rng, now: u64) -> Egg {
+        Egg::new(id, grade, rng, now, &[], 1.0)
     }
 
     pub fn is_ready(&self, now: u64) -> bool {
@@ -81,8 +92,8 @@ impl Egg {
     }
 }
 
-/// Счётчики гачи с гарантией: 10 круток без редкого — редкое гарантировано,
-/// 40 без эпика — эпическое.
+/// Счётчики гачи с гарантией: каждые 5 круток — яйцо не хуже редкого,
+/// каждые 25 — не хуже древнего. Гача дорогая, но предсказуемая.
 #[derive(Clone, Debug, Default)]
 pub struct Gacha {
     pub pulls: u32,
@@ -91,22 +102,17 @@ pub struct Gacha {
 }
 
 impl Gacha {
-    pub fn roll(&mut self, rng: &mut Rng) -> Rarity {
-        let weights = [
-            Rarity::Common.egg_weight(),
-            Rarity::Rare.egg_weight(),
-            Rarity::Epic.egg_weight(),
-            Rarity::Legendary.egg_weight(),
-        ];
+    pub fn roll_grade(&mut self, rng: &mut Rng) -> Rarity {
+        let weights = [42u32, 40, 15, 3];
         let mut idx = rng.weighted_index(&weights);
-        if self.since_epic >= 39 {
+        if self.since_epic >= 24 {
             idx = idx.max(2);
-        } else if self.since_rare >= 9 {
+        } else if self.since_rare >= 4 {
             idx = idx.max(1);
         }
-        let rarity = Rarity::ALL[idx];
+        let grade = Rarity::ALL[idx];
         self.pulls += 1;
-        match rarity {
+        match grade {
             Rarity::Common => {
                 self.since_rare += 1;
                 self.since_epic += 1;
@@ -120,17 +126,17 @@ impl Gacha {
                 self.since_epic = 0;
             }
         }
-        rarity
+        grade
     }
 
-    /// Сколько круток осталось до гарантии редкого.
+    /// Сколько круток осталось до гарантии редкого яйца.
     pub fn until_rare(&self) -> u32 {
-        10u32.saturating_sub(self.since_rare)
+        5u32.saturating_sub(self.since_rare)
     }
 
-    /// Сколько круток осталось до гарантии эпического.
+    /// Сколько круток осталось до гарантии древнего яйца.
     pub fn until_epic(&self) -> u32 {
-        40u32.saturating_sub(self.since_epic)
+        25u32.saturating_sub(self.since_epic)
     }
 }
 
@@ -139,27 +145,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn egg_reveals_matching_rarity() {
+    fn egg_rolls_a_real_species_of_any_rarity() {
         let mut rng = Rng::new(5);
-        for rarity in Rarity::ALL {
-            let egg = Egg::new(1, rarity, &mut rng, 1000);
-            assert_eq!(egg.rarity, rarity);
-            assert_eq!(
-                species::SPECIES[egg.species].rarity,
-                rarity,
-                "вид не той редкости"
-            );
-            for iv in egg.ivs {
-                assert!(iv <= 10);
-            }
-            assert!(egg.ready_at >= 1000 + rarity.hatch_minutes() * 60);
+        let mut rarities = std::collections::HashSet::new();
+        for i in 0..300 {
+            let egg = Egg::wild(i, Rarity::Common, &mut rng, 1000);
+            assert!(egg.species < crate::data::SPECIES.len());
+            rarities.insert(crate::data::SPECIES[egg.species].rarity);
+            assert!(egg.ready_at > 1000);
         }
+        assert!(
+            rarities.len() >= 2,
+            "из обычных яиц должны выпадать разные редкости видов"
+        );
     }
 
     #[test]
     fn hatching_creates_pet_of_species() {
         let mut rng = Rng::new(6);
-        let egg = Egg::new(7, Rarity::Epic, &mut rng, 0);
+        let egg = Egg::wild(7, Rarity::Epic, &mut rng, 0);
         let pet = egg.hatch(42);
         assert_eq!(pet.id, 42);
         assert_eq!(pet.species, egg.species);
@@ -172,42 +176,75 @@ mod tests {
     #[test]
     fn progress_and_speed_up() {
         let mut rng = Rng::new(7);
-        let mut egg = Egg::new(1, Rarity::Common, &mut rng, 0);
+        let mut egg = Egg::wild(1, Rarity::Common, &mut rng, 0);
         assert!(egg.progress(0) <= 0.01);
         assert!(!egg.is_ready(60));
-        egg.speed_up(3600);
+        egg.speed_up(10 * 3600);
         assert!(egg.is_ready(0));
         assert!(egg.progress(100) >= 1.0);
     }
 
     #[test]
-    fn pity_guarantees_rare() {
+    fn event_bias_makes_element_more_likely() {
+        let mut rng = Rng::new(88);
+        let mut bias_hits = 0;
+        let mut plain_hits = 0;
+        for _ in 0..1500 {
+            let biased = Egg::new(1, Rarity::Rare, &mut rng, 0, &[Element::Ice], 4.0);
+            if crate::data::SPECIES[biased.species].element == Element::Ice {
+                bias_hits += 1;
+            }
+            let plain = Egg::wild(1, Rarity::Rare, &mut rng, 0);
+            if crate::data::SPECIES[plain.species].element == Element::Ice {
+                plain_hits += 1;
+            }
+        }
+        assert!(
+            bias_hits > plain_hits * 2,
+            "событие должно смещать выбор вида: {} против {}",
+            bias_hits,
+            plain_hits
+        );
+    }
+
+    #[test]
+    fn pity_guarantees_rare_egg() {
         let mut rng = Rng::new(8);
         let mut gacha = Gacha::default();
         let mut got_rare = false;
-        for _ in 0..10 {
-            let r = gacha.roll(&mut rng);
-            if r >= Rarity::Rare {
+        for _ in 0..5 {
+            if gacha.roll_grade(&mut rng) >= Rarity::Rare {
                 got_rare = true;
             }
         }
         assert!(
             got_rare,
-            "10 круток без редкого — гарантия должна сработать"
+            "5 круток без редкого яйца — гарантия должна сработать"
         );
     }
 
     #[test]
-    fn pity_guarantees_epic() {
+    fn pity_guarantees_epic_egg() {
         let mut rng = Rng::new(9);
         let mut gacha = Gacha::default();
         let mut got_epic = false;
-        for _ in 0..40 {
-            let r = gacha.roll(&mut rng);
-            if r >= Rarity::Epic {
+        for _ in 0..25 {
+            if gacha.roll_grade(&mut rng) >= Rarity::Epic {
                 got_epic = true;
             }
         }
-        assert!(got_epic, "40 круток без эпика — гарантия должна сработать");
+        assert!(
+            got_epic,
+            "25 круток без древнего яйца — гарантия должна сработать"
+        );
+    }
+
+    #[test]
+    fn grades_have_increasing_hatch_time() {
+        let mut prev = 0;
+        for r in Rarity::ALL {
+            assert!(r.hatch_minutes() > prev);
+            prev = r.hatch_minutes();
+        }
     }
 }
