@@ -14,7 +14,7 @@ pub use food::{
     DISHES, FOODS,
 };
 pub use items::{
-    artifact, egg_price, expedition_kind, random_artifact, toy, Artifact, ExpeditionKind, Focus,
+    artifact, egg_price, expedition_kind, random_artifact, toy, Artifact, ExpeditionKind, Tilt,
     Potion, PotionEffect, Resource, Toy, ARTIFACTS, EXPEDITIONS, EXPEDITION_DURATIONS,
     TOYS,
 };

@@ -19,7 +19,7 @@ use crate::pet::{AbilityInstance, Care, Pet, Role, Sex};
 use crate::rng::Rng;
 use crate::shop::Shop;
 
-pub const SAVE_VERSION: u32 = 5;
+pub const SAVE_VERSION: u32 = 6;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).

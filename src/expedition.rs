@@ -5,7 +5,7 @@
 //! даже если игра была закрыта.
 
 use crate::battle::roll_egg_grade;
-use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS};
+use crate::data::items::{Potion, Resource, Tilt, EXPEDITIONS, EXPEDITION_DURATIONS};
 use crate::data::species::Rarity;
 use crate::events::EventBonus;
 use crate::pet::Pet;
@@ -28,6 +28,8 @@ pub struct ExpeditionOutcome {
     pub coins: u64,
     pub exp: u32,
     pub egg: Option<Rarity>,
+    /// Продукты с кухни: (индекс в FOODS, сколько).
+    pub food: Vec<(usize, u32)>,
     /// Найдена редкая реликвия (id).
     pub artifact: Option<&'static str>,
     pub lines: Vec<String>,
@@ -102,94 +104,58 @@ impl Expedition {
         };
         let scale = mult * stage_bonus * elem_bonus * hate_penalty * event_boost;
 
-        // --- основная добыча ---
-        match kind.focus {
-            crate::data::items::Focus::Food => {
-                add(
-                    &mut out.loot,
-                    Resource::Food,
-                    (4.0 + avg_level * 0.7) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Water,
-                    (2.0 + avg_level * 0.25) * scale * 0.5,
-                );
-            }
-            crate::data::items::Focus::Water => {
-                add(
-                    &mut out.loot,
-                    Resource::Water,
-                    (5.0 + avg_level * 0.9) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Food,
-                    (1.5 + avg_level * 0.2) * scale * 0.4,
-                );
-            }
-            crate::data::items::Focus::Herbs => {
-                add(
-                    &mut out.loot,
-                    Resource::Herb,
-                    (3.0 + avg_level * 0.5) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Food,
-                    (1.0 + avg_level * 0.2) * scale * 0.4,
-                );
-                if rng.chance(25.0) {
-                    add(
-                        &mut out.loot,
-                        Resource::Ore,
-                        (1.0 + avg_level * 0.1) * scale * 0.3,
-                    );
+        // --- основная добыча: отряд приносит всего понемногу ---
+        // Ресурс не выбирается заранее: маршрут лишь смещает баланс.
+        // Голод и жажда — главные ограничители роста, поэтому еды и воды
+        // всегда приходит заметно больше, чем тратится.
+        let t = kind.tilt;
+        let base = 1.0 + avg_level * 0.09;
+        let w = |tilt: Tilt, res_weight: f32| -> f32 {
+            let tilt_weight = if t == tilt { 2.4 } else { 1.0 };
+            base * res_weight * tilt_weight * scale
+        };
+        add(&mut out.loot, Resource::Food, w(Tilt::Larder, 5.0) + w(t, 2.0));
+        add(&mut out.loot, Resource::Water, w(Tilt::Springs, 5.0) + w(t, 2.0));
+        add(&mut out.loot, Resource::Herb, w(Tilt::Herbs, 3.0) + w(t, 1.2));
+        add(&mut out.loot, Resource::Ore, w(Tilt::Ore, 3.0) + w(t, 1.0));
+        add(&mut out.loot, Resource::Crystal, w(Tilt::Relics, 1.4) + w(t, 0.5));
+        add(&mut out.loot, Resource::Essence, w(Tilt::Relics, 0.9) + w(t, 0.35));
+        // «дикие» находки похода: яйца и реликвии ищут, а не добывают
+        if matches!(t, Tilt::Eggs) {
+            add(&mut out.loot, Resource::Food, w(t, 1.5));
+        }
+
+        // --- продукты на кухню ---
+        // Чем длиннее и опаснее маршрут, тем тяжелее корзины: кухня должна
+        // успевать за прожорливостью отряда.
+        {
+            let focus_bonus = match t {
+                Tilt::Larder => 1.9,
+                Tilt::Springs | Tilt::Herbs => 1.25,
+                _ => 0.85,
+            };
+            let picker_bonus: f32 = pets
+                .iter()
+                .filter_map(|p| p.role)
+                .map(|r| r.expedition_bonus(Resource::Food))
+                .sum();
+            let biases: Vec<crate::data::food::FoodCategory> = pets
+                .iter()
+                .filter_map(|p| p.role)
+                .filter_map(|r| r.food_bias())
+                .collect();
+            let amount = ((3.5 + avg_level * 0.45) * mult * focus_bonus
+                * (1.0 + picker_bonus)
+                * event_boost) as usize;
+            let amount = amount.clamp(3, 60);
+            for _ in 0..amount {
+                if let Some(idx) = roll_food_index(&mut rng, kind.element, &biases) {
+                    if let Some(entry) = out.food.iter_mut().find(|(i, _)| *i == idx) {
+                        entry.1 += 1;
+                    } else {
+                        out.food.push((idx, 1));
+                    }
                 }
-            }
-            crate::data::items::Focus::Ore => {
-                add(
-                    &mut out.loot,
-                    Resource::Ore,
-                    (3.0 + avg_level * 0.45) * scale,
-                );
-                if rng.chance(22.0 * mult.min(2.0)) {
-                    add(&mut out.loot, Resource::Crystal, 1.0 + avg_level * 0.04);
-                }
-            }
-            crate::data::items::Focus::Rare => {
-                add(
-                    &mut out.loot,
-                    Resource::Crystal,
-                    (1.0 + avg_level * 0.08) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Essence,
-                    (1.0 + avg_level * 0.06) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Ore,
-                    (2.0 + avg_level * 0.2) * scale,
-                );
-            }
-            crate::data::items::Focus::Eggs => {
-                add(
-                    &mut out.loot,
-                    Resource::Food,
-                    (1.5 + avg_level * 0.25) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Water,
-                    (1.5 + avg_level * 0.25) * scale,
-                );
-                add(
-                    &mut out.loot,
-                    Resource::Herb,
-                    (1.0 + avg_level * 0.2) * scale,
-                );
             }
         }
 
@@ -216,10 +182,10 @@ impl Expedition {
         }
 
         // --- яйцо ---
-        // яйца — большая редкость: даже дальняя разведка даёт единицы процентов
-        let egg_base = match kind.focus {
-            crate::data::items::Focus::Eggs => 1.1,
-            crate::data::items::Focus::Rare => 0.5,
+        // яйца — большая редкость: даже дальние земли дают единицы процентов
+        let egg_base = match t {
+            Tilt::Eggs => 1.1,
+            Tilt::Relics => 0.5,
             _ => 0.12,
         };
         let egg_chance = (egg_base * mult * (1.0 + stage_sum as f32 * 0.02)).min(12.0);
@@ -228,9 +194,9 @@ impl Expedition {
         }
 
         // --- редкая реликвия ---
-        let artifact_chance = match kind.focus {
-            crate::data::items::Focus::Rare => (5.5 * mult).min(35.0),
-            crate::data::items::Focus::Eggs => (1.4 * mult).min(12.0),
+        let artifact_chance = match t {
+            Tilt::Relics => (5.5 * mult).min(35.0),
+            Tilt::Eggs => (1.4 * mult).min(12.0),
             _ => (0.7 * mult).min(6.0),
         };
         if rng.chance(artifact_chance) {
@@ -262,6 +228,12 @@ impl Expedition {
             ));
         }
 
+        // --- маршрут даёт ещё и сведения о землях ---
+        out.lines.push(format!(
+            "Отряд прошёл маршрут «{}» и принёс разной добычи.",
+            kind.name
+        ));
+
         out.lines.push(format!(
             "Поход «{}» завершён: +{} монет, +{} опыта каждому.",
             kind.name, out.coins, out.exp
@@ -272,6 +244,47 @@ impl Expedition {
         }
         out
     }
+}
+
+/// Случайный продукт: чуть чаще попадаются вкусы под стихию похода.
+fn roll_food_index(
+    rng: &mut crate::rng::Rng,
+    element: crate::element::Element,
+    biases: &[crate::data::food::FoodCategory],
+) -> Option<usize> {
+    use crate::data::food::{FoodCategory, FOODS};
+    let total = FOODS.len();
+    if total == 0 {
+        return None;
+    }
+    // приоритет: вкус роли → стихия похода → что угодно
+    let mut wanted: Vec<FoodCategory> = biases.to_vec();
+    if let Some(cat) = match element {
+        crate::element::Element::Fire | crate::element::Element::Dark => Some(FoodCategory::Meat),
+        crate::element::Element::Water => Some(FoodCategory::Fruits),
+        crate::element::Element::Earth | crate::element::Element::Nature => Some(FoodCategory::Vegetables),
+        crate::element::Element::Light => Some(FoodCategory::Sweets),
+        _ => None,
+    } {
+        if !wanted.contains(&cat) {
+            wanted.push(cat);
+        }
+    }
+    for cat in wanted {
+        if !rng.chance(35.0) {
+            continue;
+        }
+        let pool: Vec<usize> = FOODS
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.category == cat)
+            .map(|(i, _)| i)
+            .collect();
+        if !pool.is_empty() {
+            return Some(*rng.pick(&pool));
+        }
+    }
+    Some(rng.range(0, total as i64 - 1) as usize)
 }
 
 /// Добавить ресурс к добыче, округляя вверх, чтобы даже малые значения не терялись.
@@ -341,7 +354,7 @@ mod tests {
     #[test]
     fn element_match_helps() {
         let mut pets = make_pets(3, 12, 3);
-        // первый поход — «Собирательство» (Природа): ставим всех природными
+        // первый маршрут — «Луговые тропы» (Природа): ставим всех природными
         for p in pets.iter_mut() {
             p.species = SPECIES
                 .iter()

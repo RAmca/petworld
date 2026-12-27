@@ -1,10 +1,10 @@
 [package]
 name = "petworld"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.70"
 authors = ["PetWorld contributors"]
-description = "Тамагочи-RPG в терминале: гача с яйцами, отряды, походы, бои и эволюции"
+description = "Тамагочи-RPG в терминале: питомцы, яйца, отряды, походы, бои и эволюции"
 license = "MIT"
 readme = "README.md"
 keywords = ["game", "terminal", "tamagotchi", "rpg", "cli"]

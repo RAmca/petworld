@@ -1,4 +1,4 @@
-//! Яйца (гача) и инкубатор.
+//! Яйца и инкубатор.
 //!
 //! Яйцо — это «слепая» коробка и большая редкость. Заранее известно только его
 //! качество; вид питомца и индивидуальные значения открываются при вылуплении.
@@ -125,54 +125,6 @@ impl Egg {
     }
 }
 
-/// Счётчики гачи с гарантией: каждые 5 круток — яйцо не хуже редкого,
-/// каждые 25 — не хуже древнего. Гача дорогая, но предсказуемая.
-#[derive(Clone, Debug, Default)]
-pub struct Gacha {
-    pub pulls: u32,
-    pub since_rare: u32,
-    pub since_epic: u32,
-}
-
-impl Gacha {
-    pub fn roll_grade(&mut self, rng: &mut Rng) -> Rarity {
-        let weights = [42u32, 40, 15, 3];
-        let mut idx = rng.weighted_index(&weights);
-        if self.since_epic >= 24 {
-            idx = idx.max(2);
-        } else if self.since_rare >= 4 {
-            idx = idx.max(1);
-        }
-        let grade = Rarity::ALL[idx];
-        self.pulls += 1;
-        match grade {
-            Rarity::Common => {
-                self.since_rare += 1;
-                self.since_epic += 1;
-            }
-            Rarity::Rare => {
-                self.since_rare = 0;
-                self.since_epic += 1;
-            }
-            Rarity::Epic | Rarity::Legendary => {
-                self.since_rare = 0;
-                self.since_epic = 0;
-            }
-        }
-        grade
-    }
-
-    /// Сколько круток осталось до гарантии редкого яйца.
-    pub fn until_rare(&self) -> u32 {
-        5u32.saturating_sub(self.since_rare)
-    }
-
-    /// Сколько круток осталось до гарантии древнего яйца.
-    pub fn until_epic(&self) -> u32 {
-        25u32.saturating_sub(self.since_epic)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,38 +189,6 @@ mod tests {
             "событие должно смещать выбор вида: {} против {}",
             bias_hits,
             plain_hits
-        );
-    }
-
-    #[test]
-    fn pity_guarantees_rare_egg() {
-        let mut rng = Rng::new(8);
-        let mut gacha = Gacha::default();
-        let mut got_rare = false;
-        for _ in 0..5 {
-            if gacha.roll_grade(&mut rng) >= Rarity::Rare {
-                got_rare = true;
-            }
-        }
-        assert!(
-            got_rare,
-            "5 круток без редкого яйца — гарантия должна сработать"
-        );
-    }
-
-    #[test]
-    fn pity_guarantees_epic_egg() {
-        let mut rng = Rng::new(9);
-        let mut gacha = Gacha::default();
-        let mut got_epic = false;
-        for _ in 0..25 {
-            if gacha.roll_grade(&mut rng) >= Rarity::Epic {
-                got_epic = true;
-            }
-        }
-        assert!(
-            got_epic,
-            "25 круток без древнего яйца — гарантия должна сработать"
         );
     }
 

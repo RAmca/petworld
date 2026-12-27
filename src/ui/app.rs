@@ -87,6 +87,7 @@ impl Screen {
             Screen::Squad => Tab::Squad,
             Screen::World | Screen::Zones => Tab::Arena,
             Screen::Expeditions => Tab::Trips,
+            Screen::Battle => Tab::Arena,
             Screen::Home | Screen::Storage => Tab::Stock,
             Screen::Kitchen => Tab::Kitchen,
             Screen::Incubator => Tab::Nursery,
@@ -153,7 +154,7 @@ pub enum Tab {
 impl Tab {
     pub fn name(self) -> &'static str {
         match self {
-            Tab::Roster => "Питомцы",
+            Tab::Roster => "Список",
             Tab::Squad => "Отряд",
             Tab::Map => "Карта",
             Tab::Arena => "Арена",
@@ -393,8 +394,8 @@ impl App {
     fn footer(&self, width: usize) -> String {
         let hints: Vec<&str> = match &self.screen {
             Screen::Main => vec![
-                "1 питомцы · 2 отряд · 3 арена · 4 походы · 5 рынок · 6 склад/кухня · 7 алтарь",
-                "Esc — назад с любого экрана · стрелки ← → — подвкладки · ? помощь · q выход",
+                "1 питомцы · 2 отряд · 3 мир · 4 походы · 5 рынок · 6 хозяйство · 7 алтарь",
+                "Esc — назад с любого экрана · стрелки ← → — подвкладки · 9 помощь · q выход",
             ],
             Screen::Pets => vec!["цифры 1-9 — выбрать · ← → подвкладки · Esc назад"],
             Screen::PetDetail(_) => vec![
@@ -847,6 +848,20 @@ impl App {
             c(fav_cat.name(), fav_cat.color()),
             c(fav_item.name, fav_cat.color())
         ));
+        let dish = pet.favorite_dish();
+        right.push(format!(
+            "{} {} {}",
+            c("Любимое блюдо:", GRAY),
+            c(dish.name, GOLD),
+            dim("— готовится на кухне")
+        ));
+        let hate_food = pet.hated_food();
+        right.push(format!(
+            "{} {} {}",
+            c("Не выносит:", GRAY),
+            c(hate_food.name, RED),
+            dim("— от него растёт ненависть")
+        ));
         right.push(String::new());
         right.push(self.care_row("Сытость", pet.care.satiety, YELLOW));
         right.push(self.care_row("Жажда", pet.care.hydration, BLUE));
@@ -1193,7 +1208,7 @@ impl App {
         }
         out.push(String::new());
         // список земель полосой с двумя строками номеров и иконок
-        out.push(region_strip(&REGIONS, cursor, gs, width));
+        out.push(region_strip(REGIONS, cursor, gs, width));
         out.push(String::new());
         out.push(section("О земле", width));
         out.push(format!(
@@ -1210,21 +1225,20 @@ impl App {
         ));
         out.push(format!("{} {}", c("Описание:", DARKGRAY), dim(region.blurb)));
         if !unlocked {
-            out.push(format!(
-                "{}",
-                c(
+            out.push(c(
                     format!(
                         "Арену откроет отряд со средним уровнем {} — сейчас {:.1}",
                         zone.req_level,
                         gs.squad_avg_level()
                     ),
                     RED
-                )
-            ));
+                ).to_string());
         }
         out
     }
 
+    /// Арена: земли списком, а у выбранной — иконки её обитателей.
+    /// Цифра — бой в зоне с этим номером.
     fn view_zones(&self, width: usize) -> Vec<String> {
         let gs = &self.gs;
         let mut out = Vec::new();
@@ -1239,7 +1253,6 @@ impl App {
         for (i, zone) in ZONES.iter().enumerate() {
             let locked = gs.squad_avg_level() < zone.req_level as f32;
             let boss_level = zone.req_level + zone.boss.level_offset;
-            let rare_level = zone.req_level + zone.boss_rare.level_offset;
             let boss_done = gs.stats.bosses_beaten.contains(&i);
             let rare_done = gs.stats.rare_bosses_beaten.contains(&i);
             let color = if locked {
@@ -1253,23 +1266,80 @@ impl App {
                 c("все боссы повержены ✓", GREEN)
             } else if boss_done {
                 c("обычный босс повержен · редкий где-то рядом", ORANGE)
-            } else if rare_done {
-                c("редкий босс повержен · обычный ждёт", YELLOW)
             } else {
-                c(
-                    format!("боссы ур.{} и {} · выходят сами", boss_level, rare_level),
-                    YELLOW,
-                )
+                c(format!("боссы ур.{} и {}", boss_level, boss_level + 1), YELLOW)
             };
+            // силуэты обитателей: первые четыре моба этой земли
+            let icons: Vec<String> = zone
+                .mobs
+                .iter()
+                .take(4)
+                .map(|m| c(enemy_mark(m), color))
+                .collect();
             out.push(format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 c(format!("[{:>2}]", i + 1), DARKGRAY),
-                pad_right(&c(zone.name, color), 26),
+                c(icons.join(" "), color),
+                pad_right(&c(zone.name, color), 24),
                 pad_right(&c(format!("[{}]", zone.element.symbol()), color), 7),
                 status
             ));
             out.push(format!("     {}", dim(zone.desc)));
         }
+        out.push(String::new());
+        // подробности о выбранной земле: имена мобов и босс
+        let chosen = self.zone_cursor.min(ZONES.len().saturating_sub(1));
+        let zone = &ZONES[chosen];
+        let locked = gs.squad_avg_level() < zone.req_level as f32;
+        out.push(section(&format!("{} — обитатели", zone.name), width));
+        let mut cards: Vec<Vec<String>> = Vec::new();
+        for mob in zone.mobs.iter().take(3) {
+            let icon = crate::ui::enemies::mob_icon(mob, true);
+            let mut card = icon;
+            card.push(c(mob.name, if locked { DARKGRAY } else { mob.element.color() }));
+            cards.push(card);
+        }
+        let height = cards.iter().map(|c| c.len()).max().unwrap_or(0);
+        // выравниваем по низу: подписи оказываются в одной строке
+        for card in cards.iter_mut() {
+            while card.len() < height {
+                card.insert(0, String::new());
+            }
+        }
+        let widths: Vec<usize> = cards
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|l| crate::ui::fmt::visible_len(l))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        for row in 0..height {
+            let cells: Vec<String> = cards
+                .iter()
+                .enumerate()
+                .map(|(i, card)| {
+                    let line = card.get(row).cloned().unwrap_or_default();
+                    pad_right(&line, widths[i])
+                })
+                .collect();
+            out.push(cells.join("   "));
+        }
+        out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            c("Босс:", DARKGRAY),
+            c(zone.boss.name, if locked { DARKGRAY } else { zone.boss.element.color() })
+        ));
+        out.push(format!(
+            "{} {}",
+            c("Редкий босс:", DARKGRAY),
+            c(
+                zone.boss_rare.name,
+                if locked { DARKGRAY } else { zone.boss_rare.element.color() }
+            )
+        ));
         out.push(String::new());
         if gs.squad_pets().is_empty() {
             out.push(c(
@@ -1299,6 +1369,38 @@ impl App {
             width,
         ));
         out.push(String::new());
+
+        // ── сцена боя: слева наш питомец, справа главный враг
+        let fighter = battle.squad[battle.active]
+            .pet_id
+            .and_then(|id| self.gs.pet(id));
+        if let Some(fighter) = fighter {
+            let mut art_lines = art::animated_block(fighter, 26, self.anim_frame);
+            art_lines.push(format!(
+                "{} {}",
+                c("ХП", GRAY),
+                bar(
+                    battle.squad[battle.active].hp as f32,
+                    battle.squad[battle.active].max_hp as f32,
+                    14,
+                    GREEN
+                )
+            ));
+            if let Some(enemy) = battle.enemies.iter().find(|e| e.alive()) {
+                let icon = crate::ui::enemies::named_icon(&enemy.name, enemy.element, false);
+                let mut right = icon;
+                right.push(c(&enemy.name, enemy.element.color()));
+                right.push(format!(
+                    "{} {}",
+                    c("ХП", GRAY),
+                    bar(enemy.hp as f32, enemy.max_hp as f32, 14, RED)
+                ));
+                out.push(vs_panel(&art_lines, &right, width));
+            } else {
+                out.extend(art_lines.into_iter().map(|l| center(&l, width)));
+            }
+            out.push(String::new());
+        }
 
         for enemy in &battle.enemies {
             let alive = enemy.alive();
@@ -1544,7 +1646,10 @@ impl App {
         }
 
         out.push(String::new());
-        out.push(section("Куда отправить", width));
+        out.push(section("Куда идти", width));
+        out.push(dim(
+            "Отряд всегда приносит всего понемногу: продукты, воду, травы и руду. Маршрут лишь смещает добычу.",
+        ));
         for (i, kind) in EXPEDITIONS.iter().enumerate() {
             out.push(format!(
                 "{} {} {}",
@@ -1583,7 +1688,7 @@ impl App {
         }
         out.push(String::new());
         out.push(c(
-            "Отправка: n ВИД ДЛИТЕЛЬНОСТЬ ПИТОМЦЫ, например: n 1 2 1 3",
+            "Отправка: n МАРШРУТ ДЛИТЕЛЬНОСТЬ ПИТОМЦЫ, например: n 1 2 1 3",
             GRAY,
         ));
         out
@@ -1713,12 +1818,12 @@ impl App {
         ));
         out.push(String::new());
         let inv = &gs.player.inventory;
-        let foods: u32 = (0..FOODS.len()).map(|i| inv.food_count(i) as u32).sum();
+        let foods: u32 = (0..FOODS.len()).map(|i| inv.food_count(i)).sum();
         let resources: u32 = Resource::ALL
             .iter()
             .map(|r| inv.count(*r))
             .sum::<u32>();
-        let potions: u32 = Potion::ALL.iter().map(|p| inv.potion_count(*p) as u32).sum();
+        let potions: u32 = Potion::ALL.iter().map(|p| inv.potion_count(*p)).sum();
         let left = vec![
             format!("{} {}", c("Продукты:", DARKGRAY), c(foods.to_string(), WHITE)),
             format!("{} {}", c("Ресурсы:", DARKGRAY), c(resources.to_string(), WHITE)),
@@ -2570,7 +2675,7 @@ impl App {
             "b" => self.screen = Screen::World,
             "n" => {
                 if tokens.len() < 4 {
-                    self.err("Использование: n ВИД ДЛИТ ПИТОМЦЫ (например: n 1 2 1 3)".to_string());
+                    self.err("Использование: n МАРШРУТ ДЛИТ ПИТОМЦЫ (например: n 1 2 1 3)".to_string());
                     return;
                 }
                 let kind = tokens[1]
@@ -2582,7 +2687,7 @@ impl App {
                     .ok()
                     .and_then(|v| v.checked_sub(1));
                 let (Some(kind), Some(dur)) = (kind, dur) else {
-                    self.err("Номера вида и длительности должны быть числами.".to_string());
+                    self.err("Номера маршрута и длительности должны быть числами.".to_string());
                     return;
                 };
                 let mut members = Vec::new();
@@ -2629,7 +2734,7 @@ impl App {
                         self.err("Нет такого похода.".to_string());
                     }
                 } else {
-                    self.err("n ВИД ДЛИТ ПИТОМЦЫ · 1-9 забрать · c N отменить".to_string());
+                    self.err("n МАРШРУТ ДЛИТ ПИТОМЦЫ · 1-9 забрать · c N отменить".to_string());
                 }
             }
         }
@@ -2821,6 +2926,12 @@ impl App {
             c("обожает:", GRAY),
             c(item.name, cat.color()),
             dim("(особенно)")
+        ));
+        let hate_food = pet.hated_food();
+        out.push(format!(
+            "{} {}",
+            c("Не выносит:", GRAY),
+            c(hate_food.name, RED)
         ));
         out.push(format!(
             "{} {} {}",
@@ -3521,6 +3632,35 @@ impl App {
     }
 }
 
+/// Две колонки — арт героя и иконка врага — разнесённые по краям кадра.
+fn vs_panel(left: &[String], right: &[String], width: usize) -> String {
+    let lw = left
+        .iter()
+        .map(|l| crate::ui::fmt::visible_len(l))
+        .max()
+        .unwrap_or(0);
+    let rw = right
+        .iter()
+        .map(|l| crate::ui::fmt::visible_len(l))
+        .max()
+        .unwrap_or(0);
+    let gap = width.saturating_sub(lw + rw).max(2);
+    let rows = left.len().max(right.len());
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let l = left.get(i).cloned().unwrap_or_default();
+        let r = right.get(i).cloned().unwrap_or_default();
+        out.push(format!(
+            "{}{}{}{}",
+            pad_right(&l, lw),
+            " ".repeat(gap),
+            " ".repeat(rw.saturating_sub(crate::ui::fmt::visible_len(&r))),
+            r
+        ));
+    }
+    out.join("\n")
+}
+
 fn section(title: &str, width: usize) -> String {
     let label = format!(" {} ", title);
     let used = crate::ui::fmt::visible_len(&label);
@@ -3542,6 +3682,11 @@ fn columns(left: &[String], right: &[String], left_width: usize) -> Vec<String> 
         out.push(format!("{} {}", pad_right(&l, left_width), r));
     }
     out
+}
+
+/// Короткая метка моба для списка земель: силуэт по имени.
+fn enemy_mark(mob: &crate::data::zones::Mob) -> &'static str {
+    crate::ui::enemies::Shape::for_mob(mob.name, mob.element).mark()
 }
 
 fn green(v: i32) -> String {

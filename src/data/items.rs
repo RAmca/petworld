@@ -559,14 +559,16 @@ impl Potion {
 
 // ---------------------------------------------------------------- походы ---
 
+/// Куда отряд держит путь. Ресурс игрок не выбирает: поход приносит всего
+/// понемногу, а маршрут лишь задаёт «уклон» — что именно попадётся чаще.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Focus {
-    Food,
-    Water,
+pub enum Tilt {
+    Larder,
+    Springs,
     Herbs,
     Ore,
-    Rare,
     Eggs,
+    Relics,
 }
 
 pub struct ExpeditionKind {
@@ -574,49 +576,49 @@ pub struct ExpeditionKind {
     pub name: &'static str,
     pub element: Element,
     pub desc: &'static str,
-    pub focus: Focus,
+    pub tilt: Tilt,
     pub danger: u32,
 }
 
 pub static EXPEDITIONS: &[ExpeditionKind] = &[
     ExpeditionKind {
         id: "forage",
-        name: "Собирательство",
+        name: "Луговые тропы",
         element: Element::Nature,
-        desc: "Ягоды, коренья, грибы. Спокойный и сытный поход.",
-        focus: Focus::Food,
+        desc: "Ближние луга: безопасно, а продукты сами идут в руки.",
+        tilt: Tilt::Larder,
         danger: 5,
     },
     ExpeditionKind {
         id: "spring",
-        name: "Водопой",
+        name: "Речные отмели",
         element: Element::Water,
-        desc: "Чистые ручьи и полные фляги.",
-        focus: Focus::Water,
+        desc: "Броды и ручьи — вода и прибрежные находки.",
+        tilt: Tilt::Springs,
         danger: 8,
     },
     ExpeditionKind {
         id: "herbalism",
-        name: "Травничество",
+        name: "Лесная чаща",
         element: Element::Nature,
-        desc: "Редкие травы в чаще леса. Иногда попадаются кристаллы.",
-        focus: Focus::Herbs,
+        desc: "Тенистый лес, где растут редкие травы и грибы.",
+        tilt: Tilt::Herbs,
         danger: 15,
     },
     ExpeditionKind {
         id: "mining",
-        name: "Рудник",
+        name: "Каменные карьеры",
         element: Element::Earth,
-        desc: "Тяжёлая работа: руда, металл и немного кристаллов.",
-        focus: Focus::Ore,
+        desc: "Тяжёлая работа под солнцем: руда и блеск металла.",
+        tilt: Tilt::Ore,
         danger: 22,
     },
     ExpeditionKind {
         id: "scouting",
-        name: "Дальняя разведка",
+        name: "Дальние земли",
         element: Element::Air,
-        desc: "Долгая дорога за горизонт. Высокий шанс найти яйцо.",
-        focus: Focus::Eggs,
+        desc: "Долгая дорога за горизонт. Говорят, там находят яйца.",
+        tilt: Tilt::Eggs,
         danger: 30,
     },
     ExpeditionKind {
@@ -624,7 +626,7 @@ pub static EXPEDITIONS: &[ExpeditionKind] = &[
         name: "Руины Древних",
         element: Element::Psychic,
         desc: "Самые опасные и самые богатые находки.",
-        focus: Focus::Rare,
+        tilt: Tilt::Relics,
         danger: 40,
     },
 ];
@@ -640,7 +642,7 @@ pub fn expedition_kind(id: &str) -> Option<&'static ExpeditionKind> {
     EXPEDITIONS.iter().find(|e| e.id == id)
 }
 
-/// Цена за яйцо в магазине и в гаче.
+/// Цена за яйцо в магазине.
 pub fn egg_price(rarity: crate::data::species::Rarity) -> u64 {
     match rarity {
         crate::data::species::Rarity::Common => 1_800,

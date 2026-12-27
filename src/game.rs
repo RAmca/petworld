@@ -1653,7 +1653,7 @@ impl GameState {
         if members.len() > SQUAD_MAX {
             return Err(format!("В поход идёт не больше {} питомцев.", SQUAD_MAX));
         }
-        let kind = EXPEDITIONS.get(kind_idx).ok_or("Нет такого похода")?;
+        let kind = EXPEDITIONS.get(kind_idx).ok_or("Нет такого маршрута")?;
         if dur_idx >= EXPEDITION_DURATIONS.len() {
             return Err("Нет такой длительности".into());
         }
@@ -1689,7 +1689,7 @@ impl GameState {
             seed,
         };
         let line = format!(
-            "Отряд «{}» отправлен(ы) в поход «{}» на {}.",
+            "Отряд «{}» отправился в поход «{}» на {}.",
             msg_names.join(", "),
             kind.name,
             crate::time::fmt_len(exp.total_duration())
@@ -1773,6 +1773,10 @@ impl GameState {
                     .push("Инкубатор был полон — яйцо продано торговцу.".to_string());
             }
         }
+        // продукты с похода — прямо в кухонный запас
+        for (idx, n) in &outcome.food {
+            self.player.inventory.add_food(*idx, *n);
+        }
         for (id, dmg) in &outcome.injuries {
             if let Some(pet) = self.pet_mut(*id) {
                 pet.care.health -= *dmg;
@@ -1820,6 +1824,20 @@ impl GameState {
             outcome.coins,
             describe_loot(&outcome.loot)
         );
+        if !outcome.food.is_empty() {
+            let total: u32 = outcome.food.iter().map(|(_, n)| *n).sum();
+            let kinds: Vec<String> = outcome
+                .food
+                .iter()
+                .take(4)
+                .map(|(i, n)| format!("{} ×{}", FOODS[*i].name, n))
+                .collect();
+            report.push_str(&format!(
+                " Продукты ({}): {}.",
+                total,
+                kinds.join(", ")
+            ));
+        }
         if !outcome.potions.is_empty() {
             let potions: Vec<String> = outcome
                 .potions
@@ -1880,7 +1898,7 @@ impl GameState {
             return "Соберите отряд из питомцев на экране «Отряд».".into();
         }
         if self.player.inventory.count(Resource::Food) < 2 {
-            return "Еда заканчивается — отправьте отряд в «Собирательство».".into();
+            return "Еда заканчивается — отправьте отряд по «Луговым тропам».".into();
         }
         let max_level = self.pets.iter().map(|p| p.level).max().unwrap_or(1);
         let locked = crate::data::ZONES.iter().find(|z| z.req_level > max_level);
