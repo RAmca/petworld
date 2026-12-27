@@ -420,7 +420,7 @@ impl App {
                 }
             }
             Screen::Expeditions => vec![
-                "n ВИД ДЛИТ ПИТОМЦЫ — отправить (n 1 2 1 3) · цифры — забрать · c отменить",
+                "n МАРШРУТ ДЛИТ ПИТОМЦЫ — отправить (n 1 2 1 3) · цифры — забрать · c N отменить",
                 "← → подвкладки · Esc назад",
             ],
             Screen::Home => vec![
@@ -1659,7 +1659,7 @@ impl App {
             ));
         }
         out.push(String::new());
-        out.push(section("Длительность", width));
+        out.push(section("Сколько идти", width));
         for (i, (_, _, label)) in EXPEDITION_DURATIONS.iter().enumerate() {
             out.push(format!(
                 "{} {} {}",
