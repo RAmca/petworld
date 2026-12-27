@@ -98,10 +98,31 @@ cd petworld
 cargo run --release
 ```
 
-**Windows**: игра работает прямо в `cmd` или PowerShell — достаточно `cargo
-run --release`. Сторонние утилиты вроде `stty` не нужны: режим терминала
-ставится через консольный API (`SetConsoleMode`), а сборки для Windows
-собираются в CI на `windows-latest`.
+### Windows
+
+В [релизах](https://github.com/RAmca/petworld/releases/latest) лежит готовый
+`petworld-windows-x86_64.exe` — скачайте и запустите из `cmd` или Windows
+Terminal (двойной щелчок тоже работает, но окно закроется сразу после выхода):
+
+```bat
+petworld-windows-x86_64.exe
+```
+
+Если хотите собрать сами, нужен Rust с [rustup.rs](https://rustup.rs)
+(на Windows он поставит MSVC-сборщик и предложит доустановить Build Tools):
+
+```bat
+git clone https://github.com/RAmca/petworld
+cd petworld
+cargo run --release
+```
+
+Сторонние утилиты вроде `stty` не нужны: режим терминала ставится через
+консольный API (`SetConsoleMode`), мышь и стрелки обрабатываются через
+`ReadConsoleInputW`. Запускать лучше в **Windows Terminal** или `cmd`:
+старый `conhost` без VT-режима может показывать цвета некорректно.
+Если терминал совсем маленький, игра сама переключится на одноколоночную
+вёрстку — разверните окно пошире.
 
 При запуске откроется меню:
 
