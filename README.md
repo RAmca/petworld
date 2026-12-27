@@ -67,8 +67,18 @@ Rust 1.70+ · **ноль внешних зависимостей** · Linux / ma
 
 ## Быстрый старт
 
+Готовая сборка для Linux x86_64 лежит в
+[релизах](https://github.com/RAmca/petworld/releases):
+
 ```bash
-git clone <ваш-репозиторий>
+chmod +x petworld-v0.4.0-linux-x86_64
+./petworld-v0.4.0-linux-x86_64
+```
+
+Или из исходников:
+
+```bash
+git clone https://github.com/RAmca/petworld
 cd petworld
 cargo run --release
 ```
@@ -330,21 +340,18 @@ cargo run --release --example balance     # баланс по зонам
 
 ---
 
-## Публикация на GitHub
+## Релизы
+
+Репозиторий: [github.com/RAmca/petworld](https://github.com/RAmca/petworld).
+Готовые сборки и заметки к версиям — в разделе Releases.
 
 ```bash
-cd petworld
-git add .
-git commit -m "PetWorld 0.3.0: меню, профили, 100 видов и 30 локаций"
-git branch -M main
-gh auth login
-gh repo create petworld --public --source=. --push
+git tag -a v0.4.1 -m "PetWorld 0.4.1"
+git push origin v0.4.1
+gh release create v0.4.1 dist/petworld-v0.4.1-linux-x86_64 --generate-notes
 ```
 
-После первого релиза (`git tag v0.3.0 && git push --tags`) проверка обновлений
-в меню найдёт его сама.
-
----
+Проверка обновлений в стартовом меню смотрит последний релиз этого репозитория.
 
 ## Лицензия
 

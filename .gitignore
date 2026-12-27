@@ -17,3 +17,7 @@ tmp_test/
 # временные файлы pty-тестов
 /pty_save/
 /smoke_save/
+
+# собранные артефакты релиза
+/dist/
+/RELEASE_NOTES.md
