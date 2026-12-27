@@ -85,13 +85,6 @@ fn term_size_from_stty() -> Option<(usize, usize)> {
 
 // --------------------------------------------------------------- Windows ---
 
-/// Снимок консольного режима, который нужно вернуть на выходе.
-#[cfg(windows)]
-pub struct ConsoleMode {
-    input: u32,
-    output: u32,
-}
-
 /// Раскладка структур консольного API.
 ///
 /// Объявлены без `cfg(windows)`, чтобы тест на размеры и смещения полей
@@ -126,7 +119,13 @@ pub mod win_types {
 
 #[cfg(windows)]
 mod win {
-    pub use super::win_types::{InputRecord, KeyEventRecord, KEY_EVENT};
+    pub use super::win_types::{InputRecord, KEY_EVENT};
+
+    /// Снимок консольного режима, который нужно вернуть на выходе.
+    pub struct ConsoleMode {
+        pub input: u32,
+        pub output: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -220,8 +219,6 @@ mod win {
         let rows = (info.window.bottom - info.window.top + 1).max(1) as usize;
         Some((rows, cols))
     }
-
-    pub const KEY_EVENT: u16 = 0x0001;
 
     #[link(name = "kernel32")]
     extern "system" {
