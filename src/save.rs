@@ -11,7 +11,7 @@ use crate::data::abilities;
 use crate::data::food::FoodCategory;
 use crate::data::items::{Potion, Resource};
 use crate::data::species::Rarity;
-use crate::egg::{Egg, Gacha};
+use crate::egg::Egg;
 use crate::expedition::Expedition;
 use crate::game::{GameState, Player, Squad, Stats};
 use crate::inventory::Inventory;
@@ -121,10 +121,6 @@ pub fn to_save(gs: &GameState) -> String {
         .map(|i| gs.player.inventory.dish_count(i).to_string())
         .collect();
     out.push_str(&format!("dishes|{}\n", dishes.join(",")));
-    out.push_str(&format!(
-        "gacha|{}|{}|{}\n",
-        gs.player.gacha.pulls, gs.player.gacha.since_rare, gs.player.gacha.since_epic
-    ));
     out.push_str(&format!(
         "meta|{}|{}|{}|{}\n",
         gs.last_tick, gs.created_at, gs.next_id, gs.active_squad
@@ -326,7 +322,6 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         player: Player {
             name: "Игрок".to_string(),
             inventory: Inventory::default(),
-            gacha: Gacha::default(),
         },
         pets: Vec::new(),
         eggs: Vec::new(),
@@ -434,11 +429,8 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     }
                 }
             }
-            "gacha" => {
-                gs.player.gacha.pulls = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                gs.player.gacha.since_rare = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-                gs.player.gacha.since_epic = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
-            }
+            // старые сохранения хранили строку "gacha|…": просто пропускаем
+            "gacha" => {}
             "meta" => {
                 gs.last_tick = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(now);
                 gs.created_at = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(now);
@@ -840,8 +832,6 @@ mod tests {
         gs.pets[2].stage = 4;
         gs.player.inventory.add(Resource::Crystal, 5);
         gs.player.inventory.add_toy("ball");
-        gs.player.gacha.pulls = 13;
-        gs.player.gacha.since_rare = 3;
         gs.eggs.push(Egg {
             id: 90,
             rarity: Rarity::Epic,
@@ -897,7 +887,6 @@ mod tests {
         assert_eq!(back.stats.bosses_beaten, vec![0, 1]);
         assert_eq!(back.player.inventory.count(Resource::Crystal), 5);
         assert!(back.player.inventory.has_toy("ball"));
-        assert_eq!(back.player.gacha.pulls, 13);
         assert_eq!(back.squads[0].members, vec![50, 51]);
     }
 

@@ -19,7 +19,6 @@ pub enum OfferKind {
     Potion(Potion, u32),
     Toy(&'static str),
     Egg(Rarity),
-    Gacha,
     Artifact(&'static str),
 }
 
@@ -203,17 +202,6 @@ impl Shop {
                 max_stock: 1,
             });
         }
-
-        // гача-яйцо: дорого и по одному
-        pool.push(Offer {
-            id: "gacha_daily".to_string(),
-            kind: OfferKind::Gacha,
-            name: "Гача-яйцо".to_string(),
-            desc: "Слепое яйцо: каждые 5 круток — редкое, каждые 25 — древнее.".to_string(),
-            price: jitter(&mut rng, crate::data::items::GACHA_PRICE),
-            stock: 1,
-            max_stock: 1,
-        });
 
         // кристаллы и эссенция
         let cc = rng.range(3, 5) as u32;
@@ -452,7 +440,7 @@ mod tests {
         assert!(shop
             .daily
             .iter()
-            .any(|o| matches!(o.kind, OfferKind::Egg(_) | OfferKind::Gacha)));
+            .any(|o| matches!(o.kind, OfferKind::Egg(_) )));
     }
 
     #[test]

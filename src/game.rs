@@ -9,11 +9,11 @@ use std::collections::HashSet;
 use crate::battle::{Battle, BattleKind, Outcome};
 use crate::data::food::{FoodCategory, FOODS};
 use crate::data::items::{
-    egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE,
+    egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS,
 };
 use crate::data::species::Rarity;
 use crate::data::ZONES;
-use crate::egg::{Egg, Gacha};
+use crate::egg::Egg;
 use crate::element::Element;
 use crate::events::{
     EventBonus, WorldEvent, EVENTS, EVENT_CHANCE, EVENT_ROLL_MAX_SECS, EVENT_ROLL_MIN_SECS,
@@ -67,7 +67,6 @@ pub struct PairRecord {
 pub struct Player {
     pub name: String,
     pub inventory: Inventory,
-    pub gacha: Gacha,
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +104,6 @@ impl GameState {
             player: Player {
                 name: player_name.to_string(),
                 inventory: Inventory::starting(),
-                gacha: Gacha::default(),
             },
             pets: Vec::new(),
             eggs: Vec::new(),
@@ -500,6 +498,26 @@ impl GameState {
     }
 
     /// Приготовить блюдо из продуктов. Нужны продукты всех категорий рецепта.
+    /// Хватает ли продуктов на блюдо — для подсветки рецептов на кухне.
+    pub fn can_cook(&self, dish_idx: usize) -> bool {
+        let Some(def) = crate::data::DISHES.get(dish_idx) else {
+            return false;
+        };
+        for cat in def.requires {
+            let needed = def.requires.iter().filter(|c| *c == cat).count() as u32;
+            let available: u32 = FOODS
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.category == *cat)
+                .map(|(i, _)| self.player.inventory.food_count(i))
+                .sum();
+            if available < needed {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn cook(&mut self, dish_idx: usize) -> Result<String, String> {
         let def = crate::data::DISHES
             .get(dish_idx)
@@ -1203,23 +1221,6 @@ impl GameState {
         Ok(msg)
     }
 
-    pub fn buy_gacha(&mut self, now: u64) -> Result<String, String> {
-        if self.eggs.len() >= MAX_EGGS {
-            return Err(format!("Инкубатор заполнен ({} яиц).", MAX_EGGS));
-        }
-        if !self.player.inventory.spend_coins(GACHA_PRICE) {
-            return Err(format!("Нужно {} монет.", GACHA_PRICE));
-        }
-        let grade = self.player.gacha.roll_grade(&mut self.rng);
-        let id = self.new_id();
-        let bonus = self.event_bonus();
-        let egg = Egg::new(id, grade, &mut self.rng, now, bonus.elements, bonus.bias());
-        self.eggs.push(egg);
-        let msg = format!("Гача: выпало {}. Поглядим, кто там…", grade.egg_name());
-        self.log(msg.clone());
-        Ok(msg)
-    }
-
     pub fn next_egg_id(&mut self) -> u64 {
         self.new_id()
     }
@@ -1246,7 +1247,7 @@ impl GameState {
         if offer.stock == 0 {
             return Err("Товар распродан до обновления.".into());
         }
-        if matches!(offer.kind, OfferKind::Egg(_) | OfferKind::Gacha) && self.eggs.len() >= MAX_EGGS
+        if matches!(offer.kind, OfferKind::Egg(_)) && self.eggs.len() >= MAX_EGGS
         {
             return Err(format!("Инкубатор заполнен ({} яиц).", MAX_EGGS));
         }
@@ -1290,15 +1291,6 @@ impl GameState {
                 let title = egg.title().to_string();
                 self.eggs.push(egg);
                 format!("Куплено яйцо: {}.", title)
-            }
-            OfferKind::Gacha => {
-                let grade = self.player.gacha.roll_grade(&mut self.rng);
-                let id = self.new_id();
-                let bonus = self.event_bonus();
-                let egg = Egg::new(id, grade, &mut self.rng, now, bonus.elements, bonus.bias());
-                let title = egg.title().to_string();
-                self.eggs.push(egg);
-                format!("Гача: выпало {}.", title)
             }
             OfferKind::Artifact(id) => {
                 self.player.inventory.add_artifact(id);

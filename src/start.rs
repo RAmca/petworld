@@ -5,6 +5,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -371,6 +372,7 @@ fn run_tui(dir: &Path) -> Option<PathBuf> {
     std::env::set_var("LINES", rows.to_string());
     // в меню читаем stdin сами, с таймаутом: отдельный поток-читатель
     // пережил бы меню и украл ввод у игры
+    #[cfg(unix)]
     let _ = Command::new("stty")
         .args(["min", "0", "time", "1"])
         .stdin(Stdio::inherit())

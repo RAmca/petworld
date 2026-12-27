@@ -650,8 +650,6 @@ pub fn egg_price(rarity: crate::data::species::Rarity) -> u64 {
     }
 }
 
-pub const GACHA_PRICE: u64 = 2_600;
-
 #[cfg(test)]
 mod tests {
     use super::*;

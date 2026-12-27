@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::battle::{BattleKind, Outcome};
 use crate::data::food::{FoodCategory, DISHES, FOODS};
-use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE};
+use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS};
+use crate::data::regions::{terrain_name, Region, REGIONS};
 use crate::data::ZONES;
 use crate::events::EVENTS;
 use crate::game::{GameState, MAX_EGGS, MAX_PETS, SQUAD_MAX};
@@ -26,22 +27,144 @@ use crate::ui::fmt::{
 };
 use crate::ui::tui::{self, Key, Terminal};
 
+/// Экран игры. Вкладок стало меньше: родственные экраны собраны в разделы,
+/// а внутри раздела переключаются подвкладки (`Tab`/`←`/`→`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
     Main,
+    /// Питомцы: список → карточка → кормление.
     Pets,
     PetDetail(u64),
-    Squad,
-    Zones,
-    Battle,
-    Expeditions,
-    Shop,
-    Incubator,
-    Storage,
     Feed(u64),
+    Squad,
+    /// Мир: карта регионов → арена зоны → походы.
+    World,
+    Zones,
+    Expeditions,
+    Battle,
+    /// Хозяйство: склад → кухня → инкубатор.
+    Home,
+    Storage,
+    Kitchen,
+    Incubator,
+    /// Рынок и алтарь живут отдельными вкладками раздела «Дела».
+    Deals,
+    Shop,
     Altar,
     Branch(u64),
     Help,
+}
+
+impl Screen {
+    /// Раздел, к которому относится экран.
+    pub fn section(&self) -> Section {
+        match self {
+            Screen::Main | Screen::Help => Section::None,
+            Screen::Pets | Screen::PetDetail(_) | Screen::Feed(_) => Section::Pets,
+            Screen::Squad => Section::Squad,
+            Screen::World | Screen::Zones | Screen::Expeditions | Screen::Battle => Section::World,
+            Screen::Home | Screen::Storage | Screen::Kitchen | Screen::Incubator => Section::Home,
+            Screen::Deals | Screen::Shop | Screen::Altar | Screen::Branch(_) => Section::Deals,
+        }
+    }
+
+    /// Вкладки раздела в порядке обхода.
+    pub fn tabs(section: Section) -> &'static [Tab] {
+        match section {
+            Section::None => &[],
+            Section::Pets => &[Tab::Roster, Tab::Squad],
+            Section::Squad => &[Tab::Roster, Tab::Squad],
+            Section::World => &[Tab::Map, Tab::Arena, Tab::Trips],
+            Section::Home => &[Tab::Stock, Tab::Kitchen, Tab::Nursery],
+            Section::Deals => &[Tab::Market, Tab::Altar],
+        }
+    }
+
+    /// Активная подвкладка.
+    pub fn tab(&self) -> Tab {
+        match self {
+            Screen::Pets | Screen::PetDetail(_) | Screen::Feed(_) => Tab::Roster,
+            Screen::Squad => Tab::Squad,
+            Screen::World | Screen::Zones => Tab::Arena,
+            Screen::Expeditions => Tab::Trips,
+            Screen::Home | Screen::Storage => Tab::Stock,
+            Screen::Kitchen => Tab::Kitchen,
+            Screen::Incubator => Tab::Nursery,
+            Screen::Deals | Screen::Shop => Tab::Market,
+            Screen::Altar | Screen::Branch(_) => Tab::Altar,
+            _ => Tab::Roster,
+        }
+    }
+
+    /// Перейти на подвкладку раздела.
+    pub fn go(tab: Tab) -> Screen {
+        match tab {
+            Tab::Roster => Screen::Pets,
+            Tab::Squad => Screen::Squad,
+            Tab::Map => Screen::World,
+            Tab::Arena => Screen::Zones,
+            Tab::Trips => Screen::Expeditions,
+            Tab::Stock => Screen::Storage,
+            Tab::Kitchen => Screen::Kitchen,
+            Tab::Nursery => Screen::Incubator,
+            Tab::Market => Screen::Shop,
+            Tab::Altar => Screen::Altar,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    None,
+    Pets,
+    Squad,
+    World,
+    Home,
+    Deals,
+}
+
+impl Section {
+    pub fn name(self) -> &'static str {
+        match self {
+            Section::None => "",
+            Section::Pets => "Питомцы",
+            Section::Squad => "Отряд",
+            Section::World => "Мир",
+            Section::Home => "Хозяйство",
+            Section::Deals => "Дела",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Roster,
+    Squad,
+    Map,
+    Arena,
+    Trips,
+    Stock,
+    Kitchen,
+    Nursery,
+    Market,
+    Altar,
+}
+
+impl Tab {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Roster => "Питомцы",
+            Tab::Squad => "Отряд",
+            Tab::Map => "Карта",
+            Tab::Arena => "Арена",
+            Tab::Trips => "Походы",
+            Tab::Stock => "Склад",
+            Tab::Kitchen => "Кухня",
+            Tab::Nursery => "Инкубатор",
+            Tab::Market => "Рынок",
+            Tab::Altar => "Алтарь",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +211,8 @@ pub struct App {
     pub last_hotspots: Vec<Hotspot>,
     /// Всплывающий баннер анимации: (текст, оставшиеся кадры).
     pub banner: Option<(String, u8)>,
+    /// Выбранная земля на карте мира.
+    pub zone_cursor: usize,
 }
 
 /// Кликабельная область кадра.
@@ -121,6 +246,7 @@ impl App {
             scroll: 0,
             last_hotspots: Vec::new(),
             banner: None,
+            zone_cursor: 0,
         }
     }
 
@@ -178,6 +304,9 @@ impl App {
         let width = crate::ui::fmt::width();
         let mut out: Vec<String> = Vec::new();
         out.push(self.header(width));
+        if let Some(tabs) = self.tabstrip(width) {
+            out.push(tabs);
+        }
         out.extend(self.event_banner(width));
         out.extend(self.body(width));
         if let Some((msg, is_err)) = &self.message {
@@ -236,24 +365,46 @@ impl App {
         )
     }
 
+    /// Полоса подвкладок текущего раздела. Активная выделена ярко,
+    /// остальные приглушены — так видно, где вы и куда можно перейти.
+    fn tabstrip(&self, width: usize) -> Option<String> {
+        let section = self.screen.section();
+        if section == Section::None {
+            return None;
+        }
+        let tabs = Screen::tabs(section);
+        if tabs.len() < 2 {
+            return None;
+        }
+        let active = self.screen.tab();
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(c(section.name(), DARKGRAY));
+        for tab in tabs {
+            if *tab == active {
+                parts.push(c(format!("▓ {} ▓", tab.name()), GOLD));
+            } else {
+                parts.push(c(format!("· {} ·", tab.name()), DARKGRAY));
+            }
+        }
+        let line = parts.join(" ");
+        Some(truncate_visible(&line, width))
+    }
+
     fn footer(&self, width: usize) -> String {
         let hints: Vec<&str> = match &self.screen {
             Screen::Main => vec![
-                "[1] питомцы · [2] отряд · [3] бой · [4] походы · [5] магазин",
-                "[6] инкубатор · [7] склад · [8] алтарь · [9] помощь · [q] выход",
+                "1 питомцы · 2 отряд · 3 арена · 4 походы · 5 рынок · 6 склад/кухня · 7 алтарь",
+                "Esc — назад с любого экрана · стрелки ← → — подвкладки · ? помощь · q выход",
             ],
-            Screen::Pets => vec!["цифры 1-9 — выбрать питомца · [b] назад · [m] меню · [?] помощь"],
+            Screen::Pets => vec!["цифры 1-9 — выбрать · ← → подвкладки · Esc назад"],
             Screen::PetDetail(_) => vec![
-                "[f] кормить · [w] поить · [p] играть · [t] погладить · [m] помыть",
-                "[s] сон · [g] тренировка · [y] игрушка · [u] приём · [k] реликвия",
-                "[e] эволюция · [r] имя · [c] наказать · [i] зелье · [d] N блюдо · [z] зум · [b] назад",
+                "f кормить · w поить · p играть · t погладить · m помыть · s сон · g тренировка",
+                "y игрушка · u приём · k реликвия · e эволюция · r имя · c наказать · i зелье",
+                "d блюдо · z зум · Esc назад",
             ],
-            Screen::Squad => {
-                vec!["цифры — вкл/выкл питомца · [a] отряд · [c] имя отряда · [b] назад"]
-            }
-            Screen::Zones => {
-                vec!["[1-9] бой (босс выходит сам) · [b] назад · [m] меню"]
-            }
+            Screen::Squad => vec!["цифры — вкл/выкл · a отряд · c имя · ← → подвкладки · Esc назад"],
+            Screen::World => vec!["← → выбрать землю · Enter — арена региона · Esc назад"],
+            Screen::Zones => vec!["1-9 — бой (босс выходит сам) · ← → подвкладки · Esc назад"],
             Screen::Battle => {
                 if self
                     .gs
@@ -262,31 +413,27 @@ impl App {
                     .map(|b| b.finished.is_some())
                     .unwrap_or(false)
                 {
-                    vec!["[Enter] — закончить бой и вернуться"]
+                    vec!["Enter — закончить бой"]
                 } else {
-                    vec!["[1-4] приём · [s] смена питомца · [i] зелье · [f] бежать"]
+                    vec!["1-4 приём · s смена · i зелье · f бежать"]
                 }
             }
             Screen::Expeditions => vec![
-                "[n] отправить: n ВИД ДЛИТ ПИТОМЦЫ (например n 1 2 1 3)",
-                "цифры — забрать поход · [c] отменить · [b] назад",
+                "n ВИД ДЛИТ ПИТОМЦЫ — отправить (n 1 2 1 3) · цифры — забрать · c отменить",
+                "← → подвкладки · Esc назад",
             ],
-            Screen::Shop => {
-                vec!["[1-9] купить · [h] часовые · [d] дневные · [s] продажа · [b] назад"]
-            }
-            Screen::Incubator => vec!["[1-9] вылупить · [u] ускорить · [g] гача-яйцо · [b] назад"],
-            Screen::Storage => vec![
-                "[c] N — приготовить блюдо · [b] назад · [m] меню",
+            Screen::Home => vec![
+                "1 склад · 2 кухня · 3 инкубатор · ← → подвкладки · Esc назад",
             ],
-            Screen::Feed(_) => vec![
-                "цифра + Enter — покормить · [b] назад",
-            ],
-            Screen::Altar => vec![
-                "[b] A B — скрестить · [r] ритуал стихии · цифры — выбрать питомца",
-                "[b] назад · [m] меню",
-            ],
-            Screen::Branch(_) => vec!["[1-3] выбрать стихию прайм-формы · [b] отмена"],
-            Screen::Help => vec!["[b] назад"],
+            Screen::Storage => vec!["c N — приготовить блюдо · ← → подвкладки · Esc назад"],
+            Screen::Kitchen => vec!["c N — приготовить · цифры — скормить блюдо питомцу · Esc назад"],
+            Screen::Incubator => vec!["1-9 вылупить · u ускорить · ← → подвкладки · Esc назад"],
+            Screen::Shop => vec!["1-9 купить · h часовые · d дневные · s продажа · Esc назад"],
+            Screen::Deals => vec!["1 рынок · 2 алтарь · ← → подвкладки · Esc назад"],
+            Screen::Feed(_) => vec!["цифра — покормить · Esc назад"],
+            Screen::Altar => vec!["b A B — скрестить · r ритуал · цифры — выбрать · Esc назад"],
+            Screen::Branch(_) => vec!["1-3 выбрать стихию · Esc отмена"],
+            Screen::Help => vec!["Esc назад"],
         };
         hints
             .iter()
@@ -301,16 +448,20 @@ impl App {
             Screen::Pets => self.view_pets(width),
             Screen::PetDetail(id) => self.view_pet_detail(*id, width),
             Screen::Squad => self.view_squad(width),
+            Screen::World => self.view_world(width),
             Screen::Zones => self.view_zones(width),
             Screen::Battle => self.view_battle(width),
             Screen::Expeditions => self.view_expeditions(width),
+            Screen::Home => self.view_home(width),
             Screen::Shop => self.view_shop(width),
             Screen::Incubator => self.view_incubator(width),
             Screen::Storage => self.view_storage(width),
+            Screen::Kitchen => self.view_kitchen(width),
             Screen::Feed(id) => self.view_feed(*id, width),
             Screen::Altar => self.view_altar(width),
             Screen::Branch(id) => self.view_branch(*id, width),
             Screen::Help => self.view_help(width),
+            Screen::Deals => self.view_deals(width),
         }
     }
 
@@ -336,10 +487,10 @@ impl App {
             out.push(String::new());
             if let Some(e) = gs.eggs.first() {
                 let text = if e.is_ready(now_secs()) {
-                    "Яйцо готово! Загляните в инкубатор (6) и вылупите питомца.".to_string()
+                    "Яйцо готово! Загляните в хозяйство (6 → инкубатор) и вылупите питомца.".to_string()
                 } else {
                     format!(
-                        "Яйцо высиживается: {} (загляните в инкубатор — 6).",
+                        "Яйцо высиживается: {} (хозяйство — 6, вкладка «Инкубатор»).",
                         fmt_len(e.time_left(now_secs()))
                     )
                 };
@@ -357,15 +508,15 @@ impl App {
             out.extend(frame(
                 "С чего начать",
                 &[
-                    format!("{} Дождитесь вылупления первого питомца.", c("1.", CYAN)),
-                    format!("{} Соберите отряд из питомцев (пункт 2).", c("2.", CYAN)),
-                    format!("{} Сходите на арену за ресурсами (пункт 3).", c("3.", CYAN)),
+                    format!("{} Дождитесь вылупления первого питомца (6).", c("1.", CYAN)),
+                    format!("{} Соберите отряд из питомцев (2).", c("2.", CYAN)),
+                    format!("{} Сходите на арену за ресурсами (3).", c("3.", CYAN)),
                     format!(
-                        "{} Отправьте питомцев в поход за едой (пункт 4).",
+                        "{} Отправьте питомцев в поход за едой (4).",
                         c("4.", CYAN)
                     ),
                     format!(
-                        "{} В магазине смотрите часовые и дневные товары (пункт 5).",
+                        "{} Кормите с кухни (6 → кухня) и подкупайте нужное на рынке (5).",
                         c("5.", CYAN)
                     ),
                 ],
@@ -1001,6 +1152,79 @@ impl App {
         out
     }
 
+    /// Декоративная карта мира: крупный фрагмент вокруг выбранного региона.
+    ///
+    /// Рисуем «окно» из трёх земель в ряд: слева и справа — соседи, в центре
+    /// выбранная земля. Соседи по краям приглушены, центр горит цветом стихии.
+    /// Под картой — список ближайших земель полосой.
+    fn view_world(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let cursor = self.zone_cursor.min(REGIONS.len().saturating_sub(1));
+        let mut out = Vec::new();
+        out.push(section("Карта земель", width));
+        out.push(dim(
+            "← → выбрать землю · Enter — арена · Esc — назад",
+        ));
+        out.push(String::new());
+        let region = &REGIONS[cursor];
+        let unlocked = gs.squad_avg_level() >= region.level() as f32;
+        let left = cursor.checked_sub(1).map(|i| &REGIONS[i]);
+        let right = REGIONS.get(cursor + 1);
+        // узкий терминал: карточки соседей не влезают — рисуем только выбранную
+        let small_w = 16usize;
+        let big_w = 30usize;
+        let fits = 2 * (small_w + 2) + (big_w + 2) + 6 <= width;
+        if fits {
+            let panels = pack_cards(
+                &[
+                    left.map(|r| region_card_small(r, gs)),
+                    Some(region_card_big(region, unlocked, gs)),
+                    right.map(|r| region_card_small(r, gs)),
+                ],
+                3,
+            );
+            out.extend(panels);
+            out.push(c("    ╰────── тропа ──────╯      ╰──── тропа ────╯", DARKGRAY));
+        } else {
+            for line in region_card_big(region, unlocked, gs) {
+                // центр + обрезка: не вылезаем за рамку на узком терминале
+                out.push(center(&truncate_visible(&line, width), width).trim_end().to_string());
+            }
+        }
+        out.push(String::new());
+        // список земель полосой с двумя строками номеров и иконок
+        out.push(region_strip(&REGIONS, cursor, gs, width));
+        out.push(String::new());
+        out.push(section("О земле", width));
+        out.push(format!(
+            "{} {}",
+            c(region.terrain.mark(), region.color()),
+            c(terrain_name(region.terrain), region.color())
+        ));
+        let zone = region.zone();
+        out.push(format!("{} {}", c("Стихия:", DARKGRAY), c(zone.element.name(), zone.element.color())));
+        out.push(format!(
+            "{} {}",
+            c("Рекомендуемый уровень:", DARKGRAY),
+            c(zone.req_level.to_string(), WHITE)
+        ));
+        out.push(format!("{} {}", c("Описание:", DARKGRAY), dim(region.blurb)));
+        if !unlocked {
+            out.push(format!(
+                "{}",
+                c(
+                    format!(
+                        "Арену откроет отряд со средним уровнем {} — сейчас {:.1}",
+                        zone.req_level,
+                        gs.squad_avg_level()
+                    ),
+                    RED
+                )
+            ));
+        }
+        out
+    }
+
     fn view_zones(&self, width: usize) -> Vec<String> {
         let gs = &self.gs;
         let mut out = Vec::new();
@@ -1478,6 +1702,101 @@ impl App {
         out
     }
 
+    /// Хозяйство одним экраном: сводка по складу, короткие подсказки,
+    /// куда идти дальше. Подвкладки переключаются стрелками.
+    fn view_home(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let mut out = Vec::new();
+        out.push(section("Хозяйство", width));
+        out.push(dim(
+            "← → между складом, кухней и инкубатором · Esc — назад",
+        ));
+        out.push(String::new());
+        let inv = &gs.player.inventory;
+        let foods: u32 = (0..FOODS.len()).map(|i| inv.food_count(i) as u32).sum();
+        let resources: u32 = Resource::ALL
+            .iter()
+            .map(|r| inv.count(*r))
+            .sum::<u32>();
+        let potions: u32 = Potion::ALL.iter().map(|p| inv.potion_count(*p) as u32).sum();
+        let left = vec![
+            format!("{} {}", c("Продукты:", DARKGRAY), c(foods.to_string(), WHITE)),
+            format!("{} {}", c("Ресурсы:", DARKGRAY), c(resources.to_string(), WHITE)),
+            format!("{} {}", c("Зелья:", DARKGRAY), c(potions.to_string(), WHITE)),
+            format!(
+                "{} {}",
+                c("Яйца:", DARKGRAY),
+                c(format!("{} из {}", gs.eggs.len(), MAX_EGGS), WHITE)
+            ),
+            format!(
+                "{} {}",
+                c("Монеры:", DARKGRAY),
+                c(format!("{} ¤", gs.player.inventory.coins), GOLD)
+            ),
+        ];
+        let ready = gs.eggs.iter().filter(|e| e.is_ready(now_secs())).count();
+        let right = vec![
+            format!(
+                "{} {}",
+                c("Готовы вылупиться:", DARKGRAY),
+                c(ready.to_string(), if ready > 0 { GREEN } else { GRAY })
+            ),
+            format!(
+                "{} {}",
+                c("Блюд в запасе:", DARKGRAY),
+                c(gs.player.inventory.total_dishes().to_string(), WHITE)
+            ),
+            format!(
+                "{} {}",
+                c("Аптечек:", DARKGRAY),
+                c(inv.potion_count(Potion::Medkit).to_string(), WHITE)
+            ),
+        ];
+        out.extend(columns(&left, &right, 26));
+        out.push(String::new());
+        out.push(section("Разделы", width));
+        out.push(format!(
+            "{} {}",
+            c("[1]", ORANGE),
+            c("Склад — продукты, ресурсы, зелья, артефакты", WHITE)
+        ));
+        out.push(format!(
+            "{} {}",
+            c("[2]", ORANGE),
+            c("Кухня — приготовить блюдо из продуктов", WHITE)
+        ));
+        out.push(format!(
+            "{} {}",
+            c("[3]", ORANGE),
+            c("Инкубатор — яйца и вылупление", WHITE)
+        ));
+        out
+    }
+
+    fn view_deals(&self, width: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        out.push(section("Дела", width));
+        out.push(dim("← → между рынком и алтарём · Esc — назад"));
+        out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            c("[1]", ORANGE),
+            c("Рынок — обмен ресурсов на монеты, зелья и игрушки", WHITE)
+        ));
+        out.push(format!(
+            "{} {}",
+            c("[2]", ORANGE),
+            c("Алтарь — обмен ресурсов на редкие находки и яйца", WHITE)
+        ));
+        out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            c("Монеты:", DARKGRAY),
+            c(format!("{} ¤", self.gs.player.inventory.coins), GOLD)
+        ));
+        out
+    }
+
     fn view_incubator(&self, width: usize) -> Vec<String> {
         let gs = &self.gs;
         let now = now_secs();
@@ -1518,22 +1837,13 @@ impl App {
             gs.player.inventory.potion_count(Potion::Incubator)
         ));
         out.push(String::new());
-        out.push(section("Гача", width));
-        out.push(format!(
-            "{} {} ¤   {} {}",
-            c("Гача-яйцо:", GRAY),
-            c(GACHA_PRICE.to_string(), YELLOW),
-            c("до гарантии редкого:", GRAY),
-            c(format!("{} круток", gs.player.gacha.until_rare()), WHITE)
+        out.push(section("Откуда берутся яйца", width));
+        out.push(dim(
+            "Яйца находят в походах, выбивают из боссов, покупают в магазине и получают в алтаре.",
         ));
-        out.push(dim(format!(
-            "Всего круток: {} · до гарантии эпика: {}",
-            gs.player.gacha.pulls,
-            gs.player.gacha.until_epic()
-        )));
         out.push(String::new());
         out.push(dim(
-            "1-9 вылупить · u N ускорить (25 мин за 1 эликсир) · g крутить гачу · b назад",
+            "1-9 вылупить · u N ускорить (25 мин за 1 эликсир) · Esc назад",
         ));
         out
     }
@@ -1737,12 +2047,12 @@ impl App {
             self.running = false;
             return;
         }
-        if cmd == "m" {
-            self.screen = Screen::Main;
-            return;
-        }
         if cmd == "?" {
             self.screen = Screen::Help;
+            return;
+        }
+        if cmd == "b" || cmd == "back" {
+            self.back();
             return;
         }
         match self.screen.clone() {
@@ -1750,36 +2060,83 @@ impl App {
             Screen::Pets => self.handle_pets(cmd, &tokens),
             Screen::PetDetail(id) => self.handle_pet_detail(id, cmd, &tokens),
             Screen::Squad => self.handle_squad(cmd, &tokens),
+            Screen::World => self.handle_world(cmd, &tokens),
             Screen::Zones => self.handle_zones(cmd, &tokens),
             Screen::Expeditions => self.handle_expeditions(cmd, &tokens),
-            Screen::Shop => self.handle_shop(cmd, &tokens),
-            Screen::Incubator => self.handle_incubator(cmd, &tokens),
+            Screen::Home => self.handle_home(cmd, &tokens),
             Screen::Storage => self.handle_storage(cmd, &tokens),
+            Screen::Kitchen => self.handle_kitchen(cmd, &tokens),
+            Screen::Incubator => self.handle_incubator(cmd, &tokens),
+            Screen::Deals => self.handle_deals(cmd, &tokens),
+            Screen::Shop => self.handle_shop(cmd, &tokens),
             Screen::Feed(id) => self.handle_feed(id, cmd, &tokens),
             Screen::Altar => self.handle_altar(cmd, &tokens),
             Screen::Branch(id) => self.handle_branch(id, cmd, &tokens),
             Screen::Battle => {}
             Screen::Help => {
-                if cmd == "b" {
-                    self.screen = Screen::Main;
-                }
+                self.screen = Screen::Main;
             }
         }
+    }
+
+    /// «Назад» — один шаг вверх по дереву экранов. Работает с любого экрана:
+    /// из боя не выйти (для этого есть `f`), из главного — никуда.
+    pub fn back(&mut self) {
+        if !self.input.is_empty() {
+            self.input.clear();
+            self.input_mode = false;
+            return;
+        }
+        self.screen = match self.screen.clone() {
+            Screen::Main => return,
+            Screen::Battle => return,
+            Screen::PetDetail(id) if self.gs.pet(id).is_some() => Screen::Pets,
+            Screen::PetDetail(_) => Screen::Pets,
+            Screen::Feed(id) if self.gs.pet(id).is_some() => Screen::PetDetail(id),
+            Screen::Feed(_) => Screen::Pets,
+            Screen::Branch(id) if self.gs.pet(id).is_some() => Screen::PetDetail(id),
+            Screen::Branch(_) => Screen::Pets,
+            Screen::Pets => Screen::Main,
+            Screen::Squad => Screen::Pets,
+            Screen::Zones => Screen::World,
+            Screen::Expeditions => Screen::World,
+            Screen::Storage | Screen::Kitchen | Screen::Incubator => Screen::Home,
+            Screen::Shop | Screen::Altar => Screen::Home,
+            Screen::World | Screen::Home | Screen::Deals | Screen::Help => Screen::Main,
+        };
+        self.message = None;
+    }
+
+    /// Переключение подвкладки внутри раздела. Если раздел из одной вкладки —
+    /// переход на соседнюю вкладку соседнего раздела.
+    pub fn switch_tab(&mut self, dir: i32) {
+        let section = self.screen.section();
+        if section == Section::None || matches!(self.screen, Screen::Battle) {
+            return;
+        }
+        let tabs = Screen::tabs(section);
+        let current = self.screen.tab();
+        let Some(pos) = tabs.iter().position(|t| *t == current) else {
+            return;
+        };
+        let len = tabs.len() as i32;
+        let next = (pos as i32 + dir).rem_euclid(len) as usize;
+        self.screen = Screen::go(tabs[next]);
     }
 
     fn handle_main(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
             "1" => self.screen = Screen::Pets,
             "2" => self.screen = Screen::Squad,
-            "3" => self.screen = Screen::Zones,
+            "3" => self.screen = Screen::World,
             "4" => self.screen = Screen::Expeditions,
             "5" => {
                 self.screen = Screen::Shop;
                 self.shop_tab = ShopTab::Hourly;
             }
-            "6" => self.screen = Screen::Incubator,
-            "7" => self.screen = Screen::Storage,
-            "8" => self.screen = Screen::Altar,
+            "6" => self.screen = Screen::Home,
+            "7" => self.screen = Screen::Altar,
+            "8" => self.screen = Screen::Storage,
             "9" => self.screen = Screen::Help,
             "b" | "" => {}
             _ => self.err("Неизвестная команда. Нажмите 9 для помощи.".to_string()),
@@ -1945,7 +2302,7 @@ impl App {
 
     fn handle_squad(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
+            "b" => self.screen = Screen::Pets,
             "a" => {
                 let n = tokens
                     .get(1)
@@ -1994,9 +2351,33 @@ impl App {
         }
     }
 
+    /// Карта: выбор земли стрелками и переход на арену.
+    fn handle_world(&mut self, cmd: &str, _tokens: &[String]) {
+        match cmd {
+            "" | "w" => {
+                let idx = self.zone_cursor.min(REGIONS.len().saturating_sub(1));
+                self.zone_cursor = idx;
+                self.screen = Screen::Zones;
+            }
+            _ => {
+                // число = номер земли в списке
+                if let Ok(n) = cmd.parse::<usize>() {
+                    if (1..=REGIONS.len()).contains(&n) {
+                        self.zone_cursor = n - 1;
+                    } else {
+                        self.err("Нет такой земли.".to_string());
+                    }
+                } else {
+                    self.err("Стрелки — выбор земли, Enter — арена.".to_string());
+                }
+            }
+        }
+    }
+
     fn handle_zones(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
+            "b" => self.screen = Screen::World,
+            "w" => self.screen = Screen::World,
             _ => {
                 if let Ok(n) = cmd.parse::<usize>() {
                     match n.checked_sub(1) {
@@ -2007,6 +2388,65 @@ impl App {
                     self.err("Введите номер зоны или [b] для возврата.".to_string());
                 }
             }
+        }
+    }
+
+    /// Хозяйство: выбор подвкладки цифрами.
+    fn handle_home(&mut self, cmd: &str, _tokens: &[String]) {
+        match cmd {
+            "1" | "w" => self.screen = Screen::Storage,
+            "2" | "e" => self.screen = Screen::Kitchen,
+            "3" | "i" => self.screen = Screen::Incubator,
+            _ => self.err("1 склад · 2 кухня · 3 инкубатор".to_string()),
+        }
+    }
+
+    /// Кухня: готовка и кормление готовыми блюдами.
+    fn handle_kitchen(&mut self, cmd: &str, tokens: &[String]) {
+        match cmd {
+            "c" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0 {
+                    self.err("Использование: c НОМЕР_РЕЦЕПТА".to_string());
+                } else {
+                    let r = self.gs.cook(n - 1);
+                    self.report(r);
+                }
+            }
+            _ => {
+                // цифра без аргумента — скормить блюдо первому питомцу отряда
+                if let Ok(n) = cmd.parse::<usize>() {
+                    let Some(pet) = self.gs.squad_pets().first().map(|p| p.id) else {
+                        self.err("Нет питомца в отряде.".to_string());
+                        return;
+                    };
+                    if n == 0 || n > DISHES.len() {
+                        self.err("Нет такого блюда.".to_string());
+                        return;
+                    }
+                    if self.gs.player.inventory.dish_count(n - 1) == 0 {
+                        self.err("Такого блюда нет в запасе — сначала приготовьте.".to_string());
+                        return;
+                    }
+                    let r = self.gs.feed_dish(pet, n - 1);
+                    self.report(r);
+                }
+            }
+        }
+    }
+
+    /// Дела: выбор между рынком и алтарём.
+    fn handle_deals(&mut self, cmd: &str, _tokens: &[String]) {
+        match cmd {
+            "1" | "s" => {
+                self.screen = Screen::Shop;
+                self.shop_tab = ShopTab::Hourly;
+            }
+            "2" | "a" | "r" => self.screen = Screen::Altar,
+            _ => self.err("1 рынок · 2 алтарь".to_string()),
         }
     }
 
@@ -2127,7 +2567,7 @@ impl App {
 
     fn handle_expeditions(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
+            "b" => self.screen = Screen::World,
             "n" => {
                 if tokens.len() < 4 {
                     self.err("Использование: n ВИД ДЛИТ ПИТОМЦЫ (например: n 1 2 1 3)".to_string());
@@ -2197,7 +2637,7 @@ impl App {
 
     fn handle_shop(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
+            "b" => self.screen = Screen::Deals,
             "h" => self.shop_tab = ShopTab::Hourly,
             "d" => self.shop_tab = ShopTab::Daily,
             "s" if tokens.len() == 1 => self.shop_tab = ShopTab::Sell,
@@ -2243,11 +2683,7 @@ impl App {
 
     fn handle_incubator(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
-            "g" => {
-                let r = self.gs.buy_gacha(now_secs());
-                self.report(r)
-            }
+            "b" => self.screen = Screen::Home,
             "u" => {
                 let n = tokens
                     .get(1)
@@ -2276,7 +2712,7 @@ impl App {
                         self.err("Нет такого яйца.".to_string());
                     }
                 } else {
-                    self.err("1-9 вылупить · u N ускорить · g гача · b назад".to_string());
+                    self.err("1-9 вылупить · u N ускорить · Esc назад".to_string());
                 }
             }
         }
@@ -2284,7 +2720,7 @@ impl App {
 
     fn handle_storage(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::Main,
+            "b" => self.screen = Screen::Home,
             "c" => {
                 let n = tokens
                     .get(1)
@@ -2299,6 +2735,70 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Кухня: рецепты, что можно приготовить из текущих продуктов,
+    /// и готовые блюда в запасе.
+    fn view_kitchen(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let mut out = Vec::new();
+        out.push(section("Кухня", width));
+        out.push(dim("c N — приготовить блюдо · 1-9 — скормить блюдо питомцу · Esc — назад"));
+        out.push(String::new());
+        // чего сколько лежит по категориям
+        let mut avail = String::new();
+        for cat in FoodCategory::ALL.iter().copied() {
+            let n: u32 = FOODS
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.category == cat)
+                .map(|(i, _)| gs.player.inventory.food_count(i))
+                .sum();
+            if n > 0 {
+                avail.push_str(&c(format!(" {} {}", cat.name(), n), cat.color()));
+            }
+        }
+        if avail.is_empty() {
+            out.push(c("Продуктов нет совсем.", YELLOW));
+        } else {
+            out.push(format!("{} {}", c("Продукты:", DARKGRAY), avail));
+        }
+        out.push(String::new());
+        out.push(section("Рецепты", width));
+        for (i, dish) in DISHES.iter().enumerate() {
+            let have = gs.can_cook(i);
+            let stock = gs.player.inventory.dish_count(i);
+            let req: Vec<String> = {
+                let mut parts: Vec<(FoodCategory, u32)> = Vec::new();
+                for cat in dish.requires {
+                    match parts.iter_mut().find(|(c, _)| c == cat) {
+                        Some((_, n)) => *n += 1,
+                        None => parts.push((*cat, 1)),
+                    }
+                }
+                parts.iter().map(|(c, n)| c.name().to_string() + "×" + &n.to_string()).collect()
+            };
+            let color = if have { WHITE } else { DARKGRAY };
+            out.push(format!(
+                "{} {} {} {}",
+                c(format!("[{}]", i + 1), DARKGRAY),
+                pad_right(&c(dish.name, color), 22),
+                dim(req.join(", ")),
+                if stock > 0 {
+                    c(format!("×{}", stock), GREEN)
+                } else {
+                    String::new()
+                }
+            ));
+            out.push(format!(
+                "     {}",
+                dim(format!(
+                    "сытость +{}, радость +{}, здоровье +{}",
+                    dish.satiety, dish.joy, dish.health
+                ))
+            ));
+        }
+        out
     }
 
     fn view_feed(&self, pet_id: u64, width: usize) -> Vec<String> {
@@ -2574,10 +3074,10 @@ impl App {
                 if !self.input.is_empty() {
                     self.input.clear();
                     self.input_mode = false;
-                } else if !matches!(self.screen, Screen::Main | Screen::Battle) {
-                    self.dispatch("b");
                 } else if matches!(self.screen, Screen::Battle) {
                     self.dispatch("");
+                } else {
+                    self.dispatch("b");
                 }
             }
             tui::Event::Key(Key::Backspace) => {
@@ -2586,7 +3086,9 @@ impl App {
                     self.input_mode = false;
                 }
             }
-            tui::Event::Key(Key::Tab) => self.dispatch("m"),
+            tui::Event::Key(Key::Tab) => self.switch_tab(1),
+            tui::Event::Key(Key::Left) => self.arrow(-1),
+            tui::Event::Key(Key::Right) => self.arrow(1),
             tui::Event::Key(Key::Up) => self.scroll = self.scroll.saturating_sub(2),
             tui::Event::Key(Key::Down) => self.scroll += 2,
             tui::Event::Key(Key::PageUp) => self.scroll = self.scroll.saturating_sub(10),
@@ -2602,6 +3104,23 @@ impl App {
             tui::Event::Eof => self.running = false,
             _ => {}
         }
+    }
+
+    /// Стрелки влево/вправо: на карте двигают выбор земли,
+    /// на остальных вкладках раздела переключают подвкладку.
+    fn arrow(&mut self, dir: i32) {
+        if !self.input.is_empty() {
+            return;
+        }
+        if matches!(self.screen, Screen::World) {
+            if matches!(self.screen, Screen::World) {
+                let len = REGIONS.len() as i32;
+                let cur = self.zone_cursor as i32;
+                self.zone_cursor = (cur + dir).rem_euclid(len) as usize;
+            }
+            return;
+        }
+        self.switch_tab(dir);
     }
 
     fn key_char(&mut self, ch: char) {
@@ -2630,18 +3149,22 @@ impl App {
 
     fn is_instant(&self, ch: char) -> bool {
         match &self.screen {
-            Screen::Main => "qb?m".contains(ch),
-            Screen::Pets => "bmz?".contains(ch),
+            Screen::Main => "qb?".contains(ch),
+            Screen::Pets => "b?".contains(ch),
             Screen::PetDetail(_) => "fwptmscegzb".contains(ch),
-            Screen::Squad => "bm".contains(ch),
-            Screen::Zones => "bm".contains(ch),
-            Screen::Battle => "fb".contains(ch),
-            Screen::Expeditions => "b".contains(ch),
+            Screen::Squad => "bac".contains(ch),
+            Screen::World => "b".contains(ch),
+            Screen::Zones => "bwr".contains(ch),
+            Screen::Battle => "fbsi".contains(ch),
+            Screen::Expeditions => "bnc".contains(ch),
+            Screen::Home => "b".contains(ch),
+            Screen::Storage => "bc".contains(ch),
+            Screen::Kitchen => "bc".contains(ch),
+            Screen::Incubator => "bsu".contains(ch),
+            Screen::Deals => "b".contains(ch),
             Screen::Shop => "hdsb".contains(ch),
-            Screen::Incubator => "gb".contains(ch),
-            Screen::Storage => "bmc".contains(ch),
             Screen::Feed(_) => "b".contains(ch),
-            Screen::Altar => "bm".contains(ch),
+            Screen::Altar => "bre".contains(ch),
             Screen::Branch(_) => "b".contains(ch),
             Screen::Help => "b".contains(ch),
         }
@@ -2921,7 +3444,7 @@ impl App {
                     }
                     self.err("Использование: b НОМЕР_1 НОМЕР_2".to_string());
                 } else {
-                    self.screen = Screen::Main;
+                    self.screen = Screen::Deals;
                 }
             }
             "r" => {
@@ -3024,6 +3547,153 @@ fn columns(left: &[String], right: &[String], left_width: usize) -> Vec<String> 
 fn green(v: i32) -> String {
     c(v.to_string(), GREEN)
 }
+
+// ------------------------------------------------------------- карта мира ---
+
+/// Большая карточка выбранной земли: рамка, рельеф и название.
+fn region_card_big(region: &Region, unlocked: bool, gs: &GameState) -> Vec<String> {
+    let color = if unlocked {
+        region.color()
+    } else {
+        DARKGRAY
+    };
+    let w = 28usize;
+    let mut out = Vec::new();
+    out.push(c(format!("╔{}╗", "═".repeat(w)), color));
+    // три строки «рельефа» с названием посередине
+    let name = truncate_visible(region.name(), w - 2);
+    for row in 0..3 {
+        if row == 1 {
+            out.push(format!(
+                "{} {} {}",
+                c("║", color),
+                pad_center(&c(&name, color), w - 2),
+                c("║", color)
+            ));
+        } else {
+            let mut line = String::new();
+            while line.chars().count() < w - 2 {
+                line.push_str(region.terrain.glyphs());
+            }
+            let line: String = line.chars().take(w - 2).collect();
+            out.push(format!(
+                "{} {} {}",
+                c("║", color),
+                c(&line, color),
+                c("║", color)
+            ));
+        }
+    }
+    out.push(c(format!("╚{}╝", "═".repeat(w)), color));
+    let zone = region.zone();
+    let boss_done = gs.stats.bosses_beaten.contains(&region.zone);
+    let mark = if !unlocked {
+        c("закрыта", RED)
+    } else if boss_done {
+        c("босс повержен ✓", GREEN)
+    } else {
+        c(format!("рекоменд. ур.{}", zone.req_level), YELLOW)
+    };
+    out.push(format!(
+        "{} {}",
+        c(format!("[{}]", zone.element.symbol()), color),
+        mark
+    ));
+    out
+}
+
+/// Маленькая карточка соседней земли.
+fn region_card_small(region: &Region, _gs: &GameState) -> Vec<String> {
+    let w = 16usize;
+    let color = DARKGRAY;
+    let mut out = Vec::new();
+    out.push(c(format!("╭{}╮", "─".repeat(w)), color));
+    let glyphs: String = region.terrain.glyphs().repeat(w).chars().take(w - 2).collect();
+    out.push(format!(
+        "{} {} {}",
+        c("│", color),
+        c(&glyphs, color),
+        c("│", color)
+    ));
+    out.push(format!(
+        "{} {} {}",
+        c("│", color),
+        pad_center(&c(truncate_visible(region.name(), w - 2), region.color()), w - 2),
+        c("│", color)
+    ));
+    let glyphs: String = region.terrain.glyphs().repeat(w).chars().take(w - 2).collect();
+    out.push(format!(
+        "{} {} {}",
+        c("│", color),
+        c(&glyphs, color),
+        c("│", color)
+    ));
+    out.push(c(format!("╰{}╯", "─".repeat(w)), color));
+    out.push(c(
+        format!("{} ур.{}", region.element().symbol(), region.level()),
+        color,
+    ));
+    out
+}
+
+/// Три карточки в ряд с выравниванием по высоте.
+fn pack_cards(cards: &[Option<Vec<String>>; 3], gap: usize) -> Vec<String> {
+    let height = cards
+        .iter()
+        .flatten()
+        .map(|card| card.len())
+        .max()
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(height);
+    for line in 0..height {
+        let cells: Vec<String> = cards
+            .iter()
+            .map(|card| {
+                card.as_ref()
+                    .and_then(|c| c.get(line).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        out.push(cells.join(&" ".repeat(gap)));
+    }
+    out
+}
+
+/// Полоса земель: номера, иконки и подчёркнутая текущая.
+fn region_strip(regions: &[Region], cursor: usize, gs: &GameState, width: usize) -> String {
+    let mut marks = String::new();
+    let mut nums = String::new();
+    for (i, region) in regions.iter().enumerate() {
+        let unlocked = gs.squad_avg_level() >= region.level() as f32;
+        let color = if i == cursor {
+            region.color()
+        } else if unlocked {
+            GRAY
+        } else {
+            DARKGRAY
+        };
+        marks.push_str(&c(region.terrain.mark(), color));
+        if i == cursor {
+            nums.push('^');
+        } else {
+            nums.push(' ');
+        }
+    }
+    let _ = width;
+    format!("{}\n{}", marks, c(&nums, ORANGE))
+}
+
+fn pad_center(text: &str, width: usize) -> String {
+    let len = crate::ui::fmt::visible_len(text);
+    if len >= width {
+        return text.to_string();
+    }
+    let total = width - len;
+    let left = total / 2;
+    let right = total - left;
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
+}
+
 fn orange(v: i32) -> String {
     c(v.to_string(), ORANGE)
 }

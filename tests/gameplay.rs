@@ -1,6 +1,8 @@
 //! Интеграционные тесты: игра проходит полный цикл без интерфейса.
 
 use petworld::data::items::{Potion, Resource, EXPEDITION_DURATIONS};
+use petworld::data::species::Rarity;
+use petworld::egg::Egg;
 use petworld::element::Element;
 use petworld::game::{GameState, MAX_EGGS};
 use petworld::pet::{stage_name, Pet};
@@ -176,15 +178,15 @@ fn shop_is_stable_across_save_and_load() {
 }
 
 #[test]
-fn gacha_fills_incubator_and_hatches() {
+fn eggs_from_wild_fill_incubator_and_hatch() {
     let mut gs = fresh_game();
     let now = gs.last_tick;
-    gs.player.inventory.add_coins(10_000);
     for _ in 0..3 {
-        gs.buy_gacha(now).unwrap();
+        let id = gs.next_egg_id();
+        let egg = Egg::new(id, Rarity::Common, &mut gs.rng, now, &[], 1.0);
+        gs.add_egg(egg).unwrap();
     }
     assert_eq!(gs.eggs.len(), 3);
-    assert_eq!(gs.player.gacha.pulls, 3);
     let egg = gs.eggs[0].clone();
     let id = egg.id;
     gs.hatch_egg(id, now + 8 * 3600).unwrap();
@@ -195,11 +197,15 @@ fn gacha_fills_incubator_and_hatches() {
 #[test]
 fn incubator_capacity_is_enforced() {
     let mut gs = fresh_game();
-    gs.player.inventory.add_coins(100_000);
+    let now = gs.last_tick;
     for _ in 0..MAX_EGGS {
-        gs.buy_gacha(gs.last_tick).unwrap();
+        let id = gs.next_egg_id();
+        let egg = Egg::new(id, Rarity::Common, &mut gs.rng, now, &[], 1.0);
+        gs.add_egg(egg).unwrap();
     }
-    assert!(gs.buy_gacha(gs.last_tick).is_err());
+    let id = gs.next_egg_id();
+    let egg = Egg::new(id, Rarity::Common, &mut gs.rng, now, &[], 1.0);
+    assert!(gs.add_egg(egg).is_err());
 }
 
 #[test]
@@ -255,11 +261,15 @@ fn ui_renders_all_screens_without_panic() {
         Screen::Pets,
         Screen::PetDetail(fire),
         Screen::Squad,
+        Screen::World,
         Screen::Zones,
         Screen::Expeditions,
+        Screen::Home,
         Screen::Shop,
         Screen::Incubator,
         Screen::Storage,
+        Screen::Kitchen,
+        Screen::Deals,
         Screen::Help,
     ];
     let mut app = App::new(gs.clone(), "test.save".into());

@@ -184,7 +184,8 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
                     let _ = gs.use_potion_on(pid, potion);
                 }
                 _ => {
-                    let _ = gs.buy_gacha(now);
+                    // десятое действие — попытка купить яйцо в лавке
+                    let _ = gs.shop_buy(false, 0, now);
                 }
             }
         }
