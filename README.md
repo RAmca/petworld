@@ -90,13 +90,18 @@ chmod +x petworld-v0.6.0-linux-x86_64
 ./petworld-v0.6.0-linux-x86_64
 ```
 
-Или из исходников:
+Или из исходников — на любой системе с Rust:
 
 ```bash
 git clone https://github.com/RAmca/petworld
 cd petworld
 cargo run --release
 ```
+
+**Windows**: игра работает прямо в `cmd` или PowerShell — достаточно `cargo
+run --release`. Сторонние утилиты вроде `stty` не нужны: режим терминала
+ставится через консольный API (`SetConsoleMode`), а сборки для Windows
+собираются в CI на `windows-latest`.
 
 При запуске откроется меню:
 
