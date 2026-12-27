@@ -827,3 +827,20 @@ fn own_abilities_are_unique_per_species() {
         }
     }
 }
+
+#[test]
+fn cooking_eats_food_and_gives_a_dish() {
+    let mut gs = fresh_game();
+    gs.player.inventory.add_food(0, 1);
+    gs.player.inventory.add_food(10, 1);
+    let count_foods = |gs: &GameState| -> u32 {
+        (0..petworld::data::FOODS.len())
+            .map(|i| gs.player.inventory.food_count(i))
+            .sum()
+    };
+    let foods_before = count_foods(&gs);
+    let dishes_before = gs.player.inventory.dish_count(0);
+    gs.cook(0).unwrap();
+    assert_eq!(count_foods(&gs), foods_before - 2, "рецепт съедает два продукта");
+    assert_eq!(gs.player.inventory.dish_count(0), dishes_before + 1);
+}
