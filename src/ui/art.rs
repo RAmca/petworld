@@ -114,6 +114,19 @@ fn prime_template(archetype: Archetype) -> &'static [&'static str] {
     }
 }
 
+/// Личный гребень вида: комбинация стихии и номера вида делает силуэт уникальным.
+fn crest_line(element: Element, seed: usize) -> String {
+    let g = element.glyph();
+    match seed % 6 {
+        0 => format!(" {}   {} ", g, g),
+        1 => format!("  {}{}{}  ", g, g, g),
+        2 => format!(" {}···{} ", g, g),
+        3 => format!("  \\{}/  ", g),
+        4 => format!("  {} {}  ", g, g),
+        _ => format!(" ·{}·{}· ", g, g),
+    }
+}
+
 fn template_for(archetype: Archetype, stage: u8) -> &'static [&'static str] {
     if stage >= 5 {
         prime_template(archetype)
@@ -136,17 +149,20 @@ pub fn color_for(pet: &Pet) -> &'static str {
 pub fn sprite(pet: &Pet) -> Vec<String> {
     let (eye, mouth) = face(pet.mood());
     let color = color_for(pet);
-    template_for(pet.species().archetype, pet.stage)
-        .iter()
-        .map(|line| {
-            let replaced = line.replace('@', eye).replace('%', mouth);
-            if crate::ui::fmt::color_enabled() {
-                format!("{}{}{}", color, replaced, RESET)
-            } else {
-                replaced
-            }
-        })
-        .collect()
+    let mut out = vec![c(crest_line(pet.element(), pet.species), color)];
+    out.extend(
+        template_for(pet.species().archetype, pet.stage)
+            .iter()
+            .map(|line| {
+                let replaced = line.replace('@', eye).replace('%', mouth);
+                if crate::ui::fmt::color_enabled() {
+                    format!("{}{}{}", color, replaced, RESET)
+                } else {
+                    replaced
+                }
+            }),
+    );
+    out
 }
 
 /// Арт питомца по «сырым» данным (для экранов, где Pet под рукой нет).
@@ -159,19 +175,28 @@ pub fn sprite_for(element: Element, stage: u8, mood: Mood, hate: bool, shiny: bo
     } else {
         element.color()
     };
-    template(stage)
-        .iter()
-        .map(|line| c(line.replace('@', eye).replace('%', mouth), color))
-        .collect()
+    let mut out = vec![c(
+        crest_line(element, element.idx() + stage as usize),
+        color,
+    )];
+    out.extend(
+        template(stage)
+            .iter()
+            .map(|line| c(line.replace('@', eye).replace('%', mouth), color)),
+    );
+    out
 }
 
 /// Неокрашенный арт (для зума и анимаций).
 pub fn plain_sprite(pet: &Pet) -> Vec<String> {
     let (eye, mouth) = face(pet.mood());
-    template_for(pet.species().archetype, pet.stage)
-        .iter()
-        .map(|line| line.replace('@', eye).replace('%', mouth))
-        .collect()
+    let mut out = vec![crest_line(pet.element(), pet.species)];
+    out.extend(
+        template_for(pet.species().archetype, pet.stage)
+            .iter()
+            .map(|line| line.replace('@', eye).replace('%', mouth)),
+    );
+    out
 }
 
 /// Арт с двойным увеличением: каждый символ превращается в «пиксель» 2×2.
@@ -197,13 +222,16 @@ pub fn animated_sprite(pet: &Pet, frame: u64) -> Vec<String> {
     let color = color_for(pet);
     let (eye, mouth) = face(pet.mood());
     let eye_char = if blinking { "-" } else { eye };
-    template_for(pet.species().archetype, pet.stage)
-        .iter()
-        .map(|line| {
-            let replaced = line.replace('@', eye_char).replace('%', mouth);
-            c(replaced, color)
-        })
-        .collect()
+    let mut out = vec![c(crest_line(pet.element(), pet.species), color)];
+    out.extend(
+        template_for(pet.species().archetype, pet.stage)
+            .iter()
+            .map(|line| {
+                let replaced = line.replace('@', eye_char).replace('%', mouth);
+                c(replaced, color)
+            }),
+    );
+    out
 }
 
 /// Блок арта с миганием, выровненный по центру.
@@ -381,6 +409,18 @@ mod tests {
                 assert!(!line.contains('{') && !line.contains('}'));
             }
         }
+    }
+
+    #[test]
+    fn different_species_have_different_art() {
+        let mut a = pet(4, Mood::Content);
+        let idx = SPECIES
+            .iter()
+            .position(|s| s.element == Element::Water)
+            .unwrap();
+        a.species = idx;
+        let b = pet(4, Mood::Content);
+        assert_ne!(sprite(&a), sprite(&b), "виды должны отличаться силуэтом");
     }
 
     #[test]

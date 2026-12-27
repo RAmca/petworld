@@ -1,7 +1,8 @@
 //! Питомец: характеристики, уход, опыт, эволюции и «характер».
 
 use crate::data::abilities::{self, AbilityDef};
-use crate::data::items::TOYS;
+use crate::data::food::{category_start, FoodCategory, FOODS};
+use crate::data::items::{Resource, TOYS};
 use crate::data::species::{self, Species};
 use crate::element::Element;
 
@@ -51,6 +52,129 @@ impl Sex {
         } else {
             Sex::Male
         }
+    }
+}
+
+/// Роль, которую питомец выбирает по юному опыту: боевая или собирательная.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Warrior,
+    Guardian,
+    Assassin,
+    Mage,
+    Tactician,
+    Hunter,
+    Forager,
+    Farmer,
+    Confectioner,
+    Prospector,
+}
+
+impl Role {
+    pub const COMBAT: [Role; 5] = [
+        Role::Warrior,
+        Role::Guardian,
+        Role::Assassin,
+        Role::Mage,
+        Role::Tactician,
+    ];
+    pub const GATHER: [Role; 5] = [
+        Role::Hunter,
+        Role::Forager,
+        Role::Farmer,
+        Role::Confectioner,
+        Role::Prospector,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Warrior => "Воин",
+            Role::Guardian => "Страж",
+            Role::Assassin => "Убийца",
+            Role::Mage => "Боевой маг",
+            Role::Tactician => "Тактик",
+            Role::Hunter => "Охотник",
+            Role::Forager => "Собиратель",
+            Role::Farmer => "Земледелец",
+            Role::Confectioner => "Кондитер",
+            Role::Prospector => "Рудокоп",
+        }
+    }
+
+    pub fn is_gather(self) -> bool {
+        Role::GATHER.contains(&self)
+    }
+
+    pub fn color(self) -> &'static str {
+        if self.is_gather() {
+            "\x1b[38;5;113m"
+        } else {
+            "\x1b[38;5;203m"
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Role::Warrior => "Атака +8%",
+            Role::Guardian => "Защита +8%",
+            Role::Assassin => "Крит +6%",
+            Role::Mage => "Атака +5%, энергия +5",
+            Role::Tactician => "Стартовая энергия +15",
+            Role::Hunter => "Больше мяса и еды в походах",
+            Role::Forager => "Больше овощей, фруктов и трав",
+            Role::Farmer => "Больше круп и еды",
+            Role::Confectioner => "Больше сладостей",
+            Role::Prospector => "Больше руды, кристаллов и эссенции",
+        }
+    }
+
+    /// Бонус к добыче конкретного ресурса в походах (доля, не множитель).
+    pub fn expedition_bonus(self, resource: Resource) -> f32 {
+        match (self, resource) {
+            (Role::Hunter, Resource::Food) => 0.6,
+            (Role::Forager, Resource::Food) => 0.25,
+            (Role::Forager, Resource::Herb) => 0.35,
+            (Role::Farmer, Resource::Food) => 0.4,
+            (Role::Farmer, Resource::Herb) => 0.1,
+            (Role::Confectioner, Resource::Food) => 0.2,
+            (Role::Prospector, Resource::Ore) => 0.5,
+            (Role::Prospector, Resource::Crystal) => 0.2,
+            (Role::Prospector, Resource::Essence) => 0.2,
+            _ => 0.0,
+        }
+    }
+
+    /// Любимая категория еды, которую роль приносит чаще.
+    pub fn food_bias(self) -> Option<FoodCategory> {
+        match self {
+            Role::Hunter => Some(FoodCategory::Meat),
+            Role::Forager => Some(FoodCategory::Fruits),
+            Role::Farmer => Some(FoodCategory::Grains),
+            Role::Confectioner => Some(FoodCategory::Sweets),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Role::Warrior => "warrior",
+            Role::Guardian => "guardian",
+            Role::Assassin => "assassin",
+            Role::Mage => "mage",
+            Role::Tactician => "tactician",
+            Role::Hunter => "hunter",
+            Role::Forager => "forager",
+            Role::Farmer => "farmer",
+            Role::Confectioner => "confectioner",
+            Role::Prospector => "prospector",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Role> {
+        Role::COMBAT
+            .into_iter()
+            .chain(Role::GATHER)
+            .find(|r| r.key() == s)
     }
 }
 
@@ -284,6 +408,13 @@ pub struct Pet {
     pub id: u64,
     pub species: usize,
     pub sex: Sex,
+    /// Любимая категория еды и любимый продукт.
+    pub fav_category: FoodCategory,
+    pub fav_item: u8,
+    /// Роль, выбранная по юному опыту.
+    pub role: Option<Role>,
+    pub juvenile_battles: u32,
+    pub juvenile_expedition_secs: u64,
     /// Наследие от алтаря: бонус к характеристикам (0.0..=0.3).
     pub lineage: f32,
     pub parents: Option<(u64, u64)>,
@@ -324,10 +455,17 @@ impl Pet {
     pub fn new(id: u64, species_idx: usize, ivs: [u8; 4], now: u64) -> Pet {
         let sp = &species::SPECIES[species_idx];
         let sex = if id % 2 == 0 { Sex::Female } else { Sex::Male };
+        let fav_category = FoodCategory::ALL[(id as usize * 3 + species_idx) % 5];
+        let fav_item = (category_start(fav_category) + (id as usize * 7) % 10) as u8;
         let mut pet = Pet {
             id,
             species: species_idx,
             sex,
+            fav_category,
+            fav_item,
+            role: None,
+            juvenile_battles: 0,
+            juvenile_expedition_secs: 0,
             lineage: 0.0,
             parents: None,
             parent_names: None,
@@ -410,10 +548,16 @@ impl Pet {
             (1.0, 1.0, 1.0, 1.0)
         };
         let lin = 1.0 + self.lineage.clamp(0.0, 0.3);
+        let (r_atk, r_def) = match self.role {
+            Some(Role::Warrior) => (1.08, 1.0),
+            Some(Role::Guardian) => (1.0, 1.08),
+            Some(Role::Mage) => (1.05, 1.0),
+            _ => (1.0, 1.0),
+        };
         let (b_hp, b_atk, b_def, b_spd) = (
             b_hp * h_hp * lin,
-            b_atk * h_atk * lin,
-            b_def * h_def * lin,
+            b_atk * h_atk * lin * r_atk,
+            b_def * h_def * lin * r_def,
             b_spd * h_spd * lin,
         );
         Stats {
@@ -426,10 +570,67 @@ impl Pet {
 
     /// Дополнительный шанс критического удара от реликвии (в процентах).
     pub fn crit_bonus(&self) -> f32 {
-        self.artifact
+        let art = self
+            .artifact
             .and_then(crate::data::artifact)
             .map(|a| a.crit)
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        let role = if self.role == Some(Role::Assassin) {
+            6.0
+        } else {
+            0.0
+        };
+        art + role
+    }
+
+    /// Стартовая энергия с учётом роли.
+    pub fn start_energy(&self) -> i32 {
+        match self.role {
+            Some(Role::Tactician) => 75,
+            Some(Role::Mage) => 65,
+            _ => 60,
+        }
+    }
+
+    /// Выбрать роль по юному опыту. Боевой путь — 80%, если дрался больше,
+    /// собирательный — 80%, если больше ходил в походы.
+    pub fn choose_role(&mut self, rng: &mut crate::rng::Rng) {
+        if self.role.is_some() {
+            return;
+        }
+        let battles = self.juvenile_battles as f32;
+        let hours = self.juvenile_expedition_secs as f32 / 3600.0;
+        let combat = if battles + hours < 0.5 {
+            rng.chance(50.0)
+        } else if battles >= hours {
+            rng.chance(80.0)
+        } else {
+            !rng.chance(80.0)
+        };
+        if combat {
+            self.role = Some(*rng.pick(&Role::COMBAT));
+        } else {
+            // собиратель чаще выбирает роль под свою любимую еду
+            let preferred = match self.fav_category {
+                FoodCategory::Meat => Role::Hunter,
+                FoodCategory::Vegetables | FoodCategory::Fruits => Role::Forager,
+                FoodCategory::Grains => Role::Farmer,
+                FoodCategory::Sweets => Role::Confectioner,
+            };
+            self.role = Some(if rng.chance(60.0) {
+                preferred
+            } else {
+                *rng.pick(&Role::GATHER)
+            });
+        }
+    }
+
+    /// Вкусовые предпочтения: (категория, конкретный продукт).
+    pub fn favorite_food(&self) -> (FoodCategory, &'static crate::data::FoodDef) {
+        let item = FOODS
+            .get(self.fav_item as usize)
+            .unwrap_or_else(|| crate::data::foods_by_category(self.fav_category)[0]);
+        (self.fav_category, item)
     }
 
     pub fn power(&self) -> i32 {
@@ -923,6 +1124,51 @@ mod tests {
         }
         assert!(p.bond > 20.0);
         assert!(p.mood() == Mood::Happy);
+    }
+
+    #[test]
+    fn young_experience_picks_role_with_bias() {
+        let mut rng = crate::rng::Rng::new(77);
+        let mut combat = 0;
+        for _ in 0..200 {
+            let mut p = pet_for(Element::Fire);
+            p.juvenile_battles = 10;
+            p.juvenile_expedition_secs = 0;
+            p.choose_role(&mut rng);
+            if !p.role.unwrap().is_gather() {
+                combat += 1;
+            }
+        }
+        assert!(
+            (110..=190).contains(&combat),
+            "80% боевых, получено {}",
+            combat
+        );
+
+        let mut gather = 0;
+        for _ in 0..200 {
+            let mut p = pet_for(Element::Water);
+            p.juvenile_battles = 0;
+            p.juvenile_expedition_secs = 5 * 3600;
+            p.choose_role(&mut rng);
+            if p.role.unwrap().is_gather() {
+                gather += 1;
+            }
+        }
+        assert!(
+            (110..=190).contains(&gather),
+            "80% собирателей, получено {}",
+            gather
+        );
+    }
+
+    #[test]
+    fn favorite_food_is_valid() {
+        let p = pet_for(Element::Nature);
+        let (cat, item) = p.favorite_food();
+        assert_eq!(cat, p.fav_category);
+        assert_eq!(item.category, cat);
+        assert_eq!(item.id, crate::data::FOODS[p.fav_item as usize].id);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Кошелёк, ресурсы, зелья и игрушки.
 
+use crate::data::food::{DISHES, FOODS};
 use crate::data::items::{Potion, Resource};
 use crate::data::TOYS;
 
@@ -12,6 +13,8 @@ pub struct Inventory {
     pub toys: Vec<String>,
     /// Уникальные реликвии (находки из походов и боссов).
     pub artifacts: Vec<String>,
+    foods: [u32; FOODS.len()],
+    dishes: [u32; DISHES.len()],
 }
 
 impl Default for Inventory {
@@ -22,6 +25,8 @@ impl Default for Inventory {
             potions: [0; Potion::ALL.len()],
             toys: Vec::new(),
             artifacts: Vec::new(),
+            foods: [0; FOODS.len()],
+            dishes: [0; DISHES.len()],
         }
     }
 }
@@ -32,7 +37,6 @@ impl Inventory {
             coins: 200,
             ..Inventory::default()
         };
-        inv.res[Resource::Food.idx()] = 8;
         inv.res[Resource::Water.idx()] = 8;
         inv.res[Resource::Herb.idx()] = 2;
         inv.res[Resource::Ore.idx()] = 1;
@@ -85,6 +89,77 @@ impl Inventory {
         }
         self.potions[potion.idx()] -= 1;
         true
+    }
+
+    pub fn food_count(&self, idx: usize) -> u32 {
+        self.foods.get(idx).copied().unwrap_or(0)
+    }
+
+    pub fn add_food(&mut self, idx: usize, amount: u32) {
+        if let Some(slot) = self.foods.get_mut(idx) {
+            *slot = slot.saturating_add(amount);
+        }
+    }
+
+    pub fn take_food(&mut self, idx: usize, amount: u32) -> bool {
+        match self.foods.get_mut(idx) {
+            Some(slot) if *slot >= amount => {
+                *slot -= amount;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn total_food(&self) -> u32 {
+        self.foods.iter().sum()
+    }
+
+    /// Съесть любые продукты (для тренировок и готовки).
+    pub fn take_any_food(
+        &mut self,
+        amount: u32,
+        category: Option<crate::data::FoodCategory>,
+    ) -> u32 {
+        let mut left = amount;
+        for (i, f) in FOODS.iter().enumerate() {
+            if left == 0 {
+                break;
+            }
+            if let Some(c) = category {
+                if f.category != c {
+                    continue;
+                }
+            }
+            let take = self.foods[i].min(left);
+            self.foods[i] -= take;
+            left -= take;
+        }
+        amount - left
+    }
+
+    pub fn dish_count(&self, idx: usize) -> u32 {
+        self.dishes.get(idx).copied().unwrap_or(0)
+    }
+
+    pub fn add_dish(&mut self, idx: usize, amount: u32) {
+        if let Some(slot) = self.dishes.get_mut(idx) {
+            *slot = slot.saturating_add(amount);
+        }
+    }
+
+    pub fn take_dish(&mut self, idx: usize) -> bool {
+        match self.dishes.get_mut(idx) {
+            Some(slot) if *slot > 0 => {
+                *slot -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn total_dishes(&self) -> u32 {
+        self.dishes.iter().sum()
     }
 
     pub fn has_toy(&self, id: &str) -> bool {
@@ -150,6 +225,8 @@ impl Inventory {
                 worth += a.price / 2;
             }
         }
+        worth += self.total_food() as u64 * 5;
+        worth += self.total_dishes() as u64 * 25;
         worth
     }
 }
@@ -162,7 +239,6 @@ mod tests {
     fn starting_inventory_is_playable() {
         let inv = Inventory::starting();
         assert!(inv.coins > 0);
-        assert!(inv.count(Resource::Food) > 0);
         assert!(inv.count(Resource::Water) > 0);
     }
 

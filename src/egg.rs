@@ -4,6 +4,7 @@
 //! качество; вид питомца и индивидуальные значения открываются при вылуплении.
 //! Даже обычное яйцо может дать легендарного питомца — просто шанс крошечный.
 
+use crate::data::food::{category_start, FoodCategory};
 use crate::data::species::{self, Rarity};
 use crate::element::Element;
 use crate::pet::{Pet, Sex};
@@ -23,6 +24,8 @@ pub struct Egg {
     pub lineage: f32,
     pub parents: Option<(u64, u64)>,
     pub parent_names: Option<(String, String)>,
+    pub fav_category: FoodCategory,
+    pub fav_item: u8,
     /// Пустое яйцо из алтаря: при вылуплении не даёт питомца.
     pub barren: bool,
 }
@@ -66,8 +69,17 @@ impl Egg {
             lineage: 0.0,
             parents: None,
             parent_names: None,
+            fav_category: FoodCategory::ALL[rng.pick_index(FoodCategory::ALL.len())],
+            fav_item: 0,
             barren: false,
         }
+        .with_favorite_item(rng)
+    }
+
+    fn with_favorite_item(mut self, rng: &mut Rng) -> Egg {
+        let start = category_start(self.fav_category);
+        self.fav_item = (start + rng.pick_index(10)) as u8;
+        self
     }
 
     /// Яйцо без учёта событий.
@@ -102,6 +114,8 @@ impl Egg {
         pet.lineage = self.lineage;
         pet.parents = self.parents;
         pet.parent_names = self.parent_names.clone();
+        pet.fav_category = self.fav_category;
+        pet.fav_item = self.fav_item;
         pet
     }
 

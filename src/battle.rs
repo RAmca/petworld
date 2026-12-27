@@ -86,7 +86,7 @@ impl Combatant {
             atk: st.atk,
             def: st.def,
             spd: st.spd,
-            energy: 60,
+            energy: pet.start_energy(),
             atk_mod: 0,
             def_mod: 0,
             mod_turns: 0,

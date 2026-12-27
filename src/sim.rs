@@ -40,6 +40,17 @@ pub fn run_selftest(steps: u64, seed: u64) -> Result<SimReport, String> {
         gs.player.inventory.add(Resource::Water, 5);
     }
     gs.player.inventory.add(Resource::Core, 20);
+    for (id, n) in [
+        ("chicken", 10),
+        ("carrot", 10),
+        ("apple", 10),
+        ("rice", 10),
+        ("honey", 5),
+    ] {
+        if let Some(i) = crate::data::food_index(id) {
+            gs.player.inventory.add_food(i, n);
+        }
+    }
     if std::env::var("SIM_DEBUG").is_ok() {
         eprintln!("start cores: {}", gs.player.inventory.count(Resource::Core));
     }

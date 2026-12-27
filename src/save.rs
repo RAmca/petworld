@@ -8,17 +8,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::data::abilities;
+use crate::data::food::FoodCategory;
 use crate::data::items::{Potion, Resource};
 use crate::data::species::Rarity;
 use crate::egg::{Egg, Gacha};
 use crate::expedition::Expedition;
 use crate::game::{GameState, Player, Squad, Stats};
 use crate::inventory::Inventory;
-use crate::pet::{AbilityInstance, Care, Pet, Sex};
+use crate::pet::{AbilityInstance, Care, Pet, Role, Sex};
 use crate::rng::Rng;
 use crate::shop::Shop;
 
-pub const SAVE_VERSION: u32 = 3;
+pub const SAVE_VERSION: u32 = 4;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).
@@ -112,6 +113,14 @@ pub fn to_save(gs: &GameState) -> String {
         "artifacts|{}\n",
         gs.player.inventory.artifacts.join(",")
     ));
+    let foods: Vec<String> = (0..crate::data::FOODS.len())
+        .map(|i| gs.player.inventory.food_count(i).to_string())
+        .collect();
+    out.push_str(&format!("foods|{}\n", foods.join(",")));
+    let dishes: Vec<String> = (0..crate::data::DISHES.len())
+        .map(|i| gs.player.inventory.dish_count(i).to_string())
+        .collect();
+    out.push_str(&format!("dishes|{}\n", dishes.join(",")));
     out.push_str(&format!(
         "gacha|{}|{}|{}\n",
         gs.player.gacha.pulls, gs.player.gacha.since_rare, gs.player.gacha.since_epic
@@ -131,7 +140,7 @@ pub fn to_save(gs: &GameState) -> String {
 
     for pet in &gs.pets {
         out.push_str(&format!(
-            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             pet.id,
             pet.species,
             clean(&pet.nickname),
@@ -179,6 +188,11 @@ pub fn to_save(gs: &GameState) -> String {
             pet.expedition_secs,
             pet.neglect_secs,
             pet.hate_trigger_secs,
+            pet.fav_category.key(),
+            pet.fav_item,
+            pet.role.map(|r| r.key()).unwrap_or("-"),
+            pet.juvenile_battles,
+            pet.juvenile_expedition_secs,
         ));
         if !pet.abilities.is_empty() {
             let abil: Vec<String> = pet
@@ -192,7 +206,7 @@ pub fn to_save(gs: &GameState) -> String {
 
     for egg in &gs.eggs {
         out.push_str(&format!(
-            "egg|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "egg|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             egg.id,
             egg.rarity.key(),
             egg.species,
@@ -209,7 +223,9 @@ pub fn to_save(gs: &GameState) -> String {
             egg.parent_names
                 .as_ref()
                 .map(|(a, b)| format!("{};{}", a, b))
-                .unwrap_or_else(|| "-".to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            egg.fav_category.key(),
+            egg.fav_item
         ));
     }
 
@@ -388,6 +404,24 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     }
                 }
             }
+            "foods" => {
+                if let Some(list) = parts.get(1) {
+                    for (i, n) in list.split(',').enumerate() {
+                        if let Ok(n) = n.parse::<u32>() {
+                            gs.player.inventory.add_food(i, n);
+                        }
+                    }
+                }
+            }
+            "dishes" => {
+                if let Some(list) = parts.get(1) {
+                    for (i, n) in list.split(',').enumerate() {
+                        if let Ok(n) = n.parse::<u32>() {
+                            gs.player.inventory.add_dish(i, n);
+                        }
+                    }
+                }
+            }
             "artifacts" => {
                 if let Some(list) = parts.get(1) {
                     for id in list.split(',') {
@@ -503,6 +537,15 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     .get(29)
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(72 * crate::time::HOUR);
+                pet.fav_category = parts
+                    .get(30)
+                    .and_then(|v| FoodCategory::parse(v))
+                    .unwrap_or(FoodCategory::Meat);
+                pet.fav_item = parts.get(31).and_then(|v| v.parse().ok()).unwrap_or(0);
+                pet.role = parts.get(32).and_then(|v| Role::parse(v));
+                pet.juvenile_battles = parts.get(33).and_then(|v| v.parse().ok()).unwrap_or(0);
+                pet.juvenile_expedition_secs =
+                    parts.get(34).and_then(|v| v.parse().ok()).unwrap_or(0);
                 pet.nickname = nickname.clone();
                 pet.abilities.clear();
                 gs.pets.push(pet);
@@ -546,6 +589,11 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                     barren: parts.get(10) == Some(&"1"),
                     parents: None,
                     parent_names: None,
+                    fav_category: parts
+                        .get(13)
+                        .and_then(|v| FoodCategory::parse(v))
+                        .unwrap_or(FoodCategory::Meat),
+                    fav_item: parts.get(14).and_then(|v| v.parse().ok()).unwrap_or(0),
                 };
                 if let Some(raw) = parts.get(11) {
                     if *raw != "-" {
@@ -699,6 +747,33 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         }
     }
 
+    if version < 4 {
+        // старые «порции еды» превращаются в случайные продукты
+        let legacy = gs.player.inventory.count(crate::data::Resource::Food);
+        if legacy > 0 {
+            gs.player
+                .inventory
+                .take(crate::data::Resource::Food, legacy);
+            for _ in 0..legacy {
+                let idx = gs.rng.range(0, crate::data::FOODS.len() as i64 - 1) as usize;
+                gs.player.inventory.add_food(idx, 1);
+            }
+        }
+        for pet in gs.pets.iter_mut() {
+            if pet.stage >= 3 && pet.role.is_none() {
+                pet.juvenile_battles = pet.battles_won;
+                pet.juvenile_expedition_secs = pet.expedition_secs;
+            }
+        }
+        let mut rng = gs.rng.clone();
+        for pet in gs.pets.iter_mut() {
+            if pet.stage >= 3 && pet.role.is_none() {
+                pet.choose_role(&mut rng);
+            }
+        }
+        gs.rng = rng;
+    }
+
     if gs.squads.is_empty() {
         gs.squads.push(Squad {
             name: "Основной".to_string(),
@@ -765,6 +840,8 @@ mod tests {
             lineage: 0.08,
             parents: Some((50, 51)),
             parent_names: Some(("Мама".to_string(), "Папа".to_string())),
+            fav_category: crate::data::FoodCategory::Meat,
+            fav_item: 0,
             barren: false,
         });
         gs.expeditions.push(Expedition {
@@ -883,6 +960,13 @@ mod tests {
             egg.parents = Some((1, 2));
             egg.parent_names = Some(("Мама".to_string(), "Папа".to_string()));
         }
+        gs.player.inventory.add_food(0, 3);
+        gs.player.inventory.add_food(12, 2);
+        gs.player.inventory.add_dish(1, 1);
+        gs.pets[0].fav_category = crate::data::FoodCategory::Sweets;
+        gs.pets[0].fav_item = 40;
+        gs.pets[0].role = Some(Role::Hunter);
+        gs.pets[0].juvenile_battles = 7;
         gs.bred_pairs.push(crate::game::PairRecord {
             a: 1,
             b: 2,
@@ -897,6 +981,12 @@ mod tests {
         assert_eq!(back.eggs[0].sex, Sex::Male);
         assert!(back.eggs[0].barren);
         assert_eq!(back.eggs[0].parents, Some((1, 2)));
+        assert_eq!(back.player.inventory.food_count(0), 5);
+        assert_eq!(back.player.inventory.food_count(12), 2);
+        assert_eq!(back.player.inventory.dish_count(1), 1);
+        assert_eq!(back.pets[0].fav_category, crate::data::FoodCategory::Sweets);
+        assert_eq!(back.pets[0].role, Some(Role::Hunter));
+        assert_eq!(back.pets[0].juvenile_battles, 7);
         assert_eq!(back.bred_pairs.len(), 1);
         assert_eq!(back.bred_pairs[0].children, 2);
     }

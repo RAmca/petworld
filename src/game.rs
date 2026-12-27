@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use crate::battle::{Battle, BattleKind, Outcome};
+use crate::data::food::{FoodCategory, FOODS};
 use crate::data::items::{
     egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE,
 };
@@ -138,6 +139,17 @@ impl GameState {
         starter.ready_at = now + 60;
         gs.eggs.push(starter);
         gs.player.inventory.add_potion(Potion::Incubator, 1);
+        for (id, n) in [
+            ("chicken", 2),
+            ("carrot", 2),
+            ("apple", 2),
+            ("rice", 2),
+            ("honey", 1),
+        ] {
+            if let Some(i) = crate::data::food_index(id) {
+                gs.player.inventory.add_food(i, n);
+            }
+        }
         gs.shop.ensure_fresh(now);
         gs.log
             .push("Добро пожаловать в Петровский мир!".to_string());
@@ -360,6 +372,20 @@ impl GameState {
         events
     }
 
+    /// Выдать продукты: категории с бонусом выпадают чаще.
+    pub fn grant_food(&mut self, amount: u32, bonus: &[(FoodCategory, f32)]) {
+        for _ in 0..amount {
+            let mut weights = [10u32; 5];
+            for (cat, w) in bonus {
+                weights[cat.idx()] += (w.max(0.0) * 100.0) as u32;
+            }
+            let cat = FoodCategory::ALL[self.rng.weighted_index(&weights)];
+            let start = crate::data::food::category_start(cat);
+            let idx = start + self.rng.pick_index(10);
+            self.player.inventory.add_food(idx, 1);
+        }
+    }
+
     // --------------------------------------------------------------- уход ---
 
     fn care_step(
@@ -380,16 +406,97 @@ impl GameState {
         Ok(msg)
     }
 
-    pub fn feed(&mut self, pet_id: u64) -> Result<String, String> {
-        if !self.player.inventory.take(Resource::Food, 1) {
-            return Err("Нет еды. Загляните в магазин или отправьте отряд за провизией.".into());
+    /// Накормить конкретным продуктом (индекс в FOODS).
+    pub fn feed_food(&mut self, pet_id: u64, food_idx: usize) -> Result<String, String> {
+        let def = FOODS.get(food_idx).ok_or("Нет такого продукта")?;
+        if self.player.inventory.food_count(food_idx) == 0 {
+            return Err("Этого продукта нет в запасах.".into());
         }
+        self.player.inventory.take_food(food_idx, 1);
+        let category = def.category;
+        let satiety = def.satiety;
+        let joy = def.joy;
         self.care_step(pet_id, |p| {
-            p.care.satiety += 28.0;
-            p.bond = (p.bond + 0.4).min(100.0);
-            p.hate_meter = (p.hate_meter - 0.5).max(0.0);
-            Ok(format!("{} ест с аппетитом.", p.display_name()))
+            p.care.satiety += satiety;
+            p.care.joy += joy;
+            let mut msg = format!("{} ест «{}».", p.display_name(), def.name);
+            if p.fav_item as usize == food_idx {
+                p.care.joy += 20.0;
+                p.bond = (p.bond + 3.0).min(100.0);
+                p.hate_meter = (p.hate_meter - 1.0).max(0.0);
+                msg.push_str(" Это любимое лакомство!");
+            } else if p.fav_category == category {
+                p.care.joy += 8.0;
+                p.bond = (p.bond + 1.0).min(100.0);
+                msg.push_str(" Любимая категория — доволен.");
+            } else {
+                p.bond = (p.bond + 0.3).min(100.0);
+            }
+            Ok(msg)
         })
+    }
+
+    /// Накормить первым доступным продуктом (для тренировок и автотестов).
+    pub fn feed(&mut self, pet_id: u64) -> Result<String, String> {
+        let inv = &self.player.inventory;
+        let idx = (0..FOODS.len())
+            .find(|i| inv.food_count(*i) > 0)
+            .ok_or("Нет еды. Отправьте отряд в поход или загляните в магазин.")?;
+        self.feed_food(pet_id, idx)
+    }
+
+    /// Покормить блюдом с кухни.
+    pub fn feed_dish(&mut self, pet_id: u64, dish_idx: usize) -> Result<String, String> {
+        let def = crate::data::DISHES
+            .get(dish_idx)
+            .ok_or("Нет такого блюда")?;
+        if !self.player.inventory.take_dish(dish_idx) {
+            return Err("Такого блюда нет.".into());
+        }
+        let satiety = def.satiety;
+        let joy = def.joy;
+        let health = def.health;
+        let bond = def.bond;
+        let name = def.name;
+        self.care_step(pet_id, |p| {
+            p.care.satiety += satiety;
+            p.care.joy += joy;
+            p.care.health += health;
+            p.bond = (p.bond + bond).min(100.0);
+            p.hate_meter = (p.hate_meter - 2.0).max(0.0);
+            Ok(format!("{} с аппетитом ест «{}».", p.display_name(), name))
+        })
+    }
+
+    /// Приготовить блюдо из продуктов. Нужны продукты всех категорий рецепта.
+    pub fn cook(&mut self, dish_idx: usize) -> Result<String, String> {
+        let def = crate::data::DISHES
+            .get(dish_idx)
+            .ok_or("Нет такого рецепта")?;
+        // проверяем наличие по категориям
+        for cat in def.requires {
+            let needed = def.requires.iter().filter(|c| *c == cat).count() as u32;
+            let available: u32 = FOODS
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.category == *cat)
+                .map(|(i, _)| self.player.inventory.food_count(i))
+                .sum();
+            if available < needed {
+                return Err(format!(
+                    "Не хватает продуктов категории «{}» (нужно {}).",
+                    cat.name(),
+                    needed
+                ));
+            }
+        }
+        for cat in def.requires {
+            self.player.inventory.take_any_food(1, Some(*cat));
+        }
+        self.player.inventory.add_dish(dish_idx, 1);
+        let msg = format!("Приготовлено блюдо «{}».", def.name);
+        self.log(msg.clone());
+        Ok(msg)
     }
 
     pub fn water(&mut self, pet_id: u64) -> Result<String, String> {
@@ -496,13 +603,13 @@ impl GameState {
             }
         }
         let inv = &mut self.player.inventory;
-        if inv.count(Resource::Food) < 2 || inv.count(Resource::Water) < 2 {
-            return Err("Для тренировки нужно 2 еды и 2 воды.".into());
+        if inv.total_food() < 2 || inv.count(Resource::Water) < 2 {
+            return Err("Для тренировки нужно 2 продукта и 2 воды.".into());
         }
         if inv.coins < 20 {
             return Err("Нужно 20 монет на снаряды и инвентарь.".into());
         }
-        inv.take(Resource::Food, 2);
+        inv.take_any_food(2, None);
         inv.take(Resource::Water, 2);
         inv.spend_coins(20);
         let mut level_msgs = Vec::new();
@@ -695,6 +802,20 @@ impl GameState {
             let stage_now = pet.stage;
             (msg, name, stage_now)
         };
+        // роль выбирается один раз, когда питомец выходит из младенчества
+        if let Some(idx) = self.pets.iter().position(|p| p.id == pet_id) {
+            if self.pets[idx].stage >= 3 && self.pets[idx].role.is_none() {
+                self.pets[idx].choose_role(&mut self.rng);
+                let role = self.pets[idx].role.unwrap();
+                let name = self.pets[idx].display_name().to_string();
+                self.log(format!(
+                    "{} выбирает путь: {} ({}).",
+                    name,
+                    role.name(),
+                    role.desc()
+                ));
+            }
+        }
         // ресурсы списываем только после удачной эволюции
         self.player.inventory.take(Resource::Core, req.cores);
         self.player.inventory.take(Resource::Crystal, req.crystals);
@@ -1114,8 +1235,13 @@ impl GameState {
         let bought = self.shop.buy(hourly, idx)?;
         let msg = match bought.kind.clone() {
             OfferKind::Resource(res, n) => {
-                self.player.inventory.add(res, n);
-                format!("Куплено: {} ×{}.", res.name(), n)
+                if res == Resource::Food {
+                    self.grant_food(n, &[]);
+                    format!("Куплено продуктов: {} шт.", n)
+                } else {
+                    self.player.inventory.add(res, n);
+                    format!("Куплено: {} ×{}.", res.name(), n)
+                }
             }
             OfferKind::Potion(p, n) => {
                 self.player.inventory.add_potion(p, n);
@@ -1238,28 +1364,6 @@ impl GameState {
         EventBonus::for_event(self.event.as_ref(), now_secs())
     }
 
-    /// Яйцо-подарок за первое прохождение босса: один раз на зону.
-    fn boss_egg_gift(&mut self, grade: Rarity, why: &str) {
-        if self.eggs.len() >= MAX_EGGS {
-            self.player.inventory.add_coins(egg_price(grade) / 2);
-            self.log("Инкубатор полон — яйцо продано торговцу.");
-            return;
-        }
-        let id = self.new_id();
-        let bonus = self.event_bonus();
-        let egg = Egg::new(
-            id,
-            grade,
-            &mut self.rng,
-            now_secs(),
-            bonus.elements,
-            bonus.bias(),
-        );
-        let title = egg.title().to_string();
-        self.eggs.push(egg);
-        self.log(format!("{} яйцо: {}!", why, title));
-    }
-
     pub fn start_battle(
         &mut self,
         zone_idx: usize,
@@ -1377,8 +1481,13 @@ impl GameState {
                 let rewards = battle.rewards.clone().unwrap_or_default();
                 self.player.inventory.add_coins(rewards.coins);
                 self.stats.coins_earned += rewards.coins;
+                let bias = food_bias_for(&self.squad_pets());
                 for (res, n) in &rewards.loot {
-                    self.player.inventory.add(*res, *n);
+                    if *res == Resource::Food {
+                        self.grant_food(*n, &bias);
+                    } else {
+                        self.player.inventory.add(*res, *n);
+                    }
                 }
                 if let Some(rarity) = rewards.egg {
                     if self.eggs.len() < MAX_EGGS {
@@ -1409,7 +1518,6 @@ impl GameState {
                     self.log(
                         "Впервые повержен редкий босс зоны! Бонус: 7 кристаллов и 5 эссенции.",
                     );
-                    self.boss_egg_gift(Rarity::Rare, "Редкий босс оставил");
                 }
                 if is_boss && !self.stats.bosses_beaten.contains(&zone_idx) {
                     self.stats.bosses_beaten.push(zone_idx);
@@ -1432,7 +1540,6 @@ impl GameState {
                         self.player.inventory.add(Resource::Crystal, 4);
                         self.log("Все реликвии уже собраны — бонус: 4 кристалла.");
                     }
-                    self.boss_egg_gift(Rarity::Common, "Первый босс зоны оставил");
                 }
                 // опыт всем участникам (событие щедрее к своим стихиям)
                 let event_xp = battle.event;
@@ -1496,6 +1603,9 @@ impl GameState {
                     } else {
                         pet.battles_won += 1;
                         pet.bond = (pet.bond + 2.0).min(100.0);
+                        if pet.stage <= 3 {
+                            pet.juvenile_battles += 1;
+                        }
                     }
                     pet.care.clamp();
                 }
@@ -1588,8 +1698,18 @@ impl GameState {
         let bonus = self.event_bonus();
         let mut outcome = exp.resolve(&refs, bonus);
 
+        let bias = food_bias_for(
+            &member_ids
+                .iter()
+                .filter_map(|id| self.pet(*id))
+                .collect::<Vec<_>>(),
+        );
         for (res, n) in &outcome.loot {
-            self.player.inventory.add(*res, *n);
+            if *res == Resource::Food {
+                self.grant_food(*n, &bias);
+            } else {
+                self.player.inventory.add(*res, *n);
+            }
         }
         self.player.inventory.add_coins(outcome.coins);
         self.stats.coins_earned += outcome.coins;
@@ -1645,6 +1765,9 @@ impl GameState {
             if let Some(pet) = self.pet_mut(*id) {
                 pet.expeditions_done += 1;
                 pet.expedition_secs += exp.total_duration();
+                if pet.stage <= 3 {
+                    pet.juvenile_expedition_secs += exp.total_duration();
+                }
             }
             let mut lines = Vec::new();
             if let Some(pet) = self.pet_mut(*id) {
@@ -1745,6 +1868,33 @@ impl GameState {
     }
 }
 
+/// Категории еды, которые отряд любит и к которым тяготеют роли.
+pub fn food_bias_for(pets: &[&Pet]) -> Vec<(FoodCategory, f32)> {
+    let mut bias: Vec<(FoodCategory, f32)> = Vec::new();
+    for p in pets {
+        if let Some((cat, _)) = bias.iter_mut().find(|(c, _)| *c == p.fav_category) {
+            *cat = p.fav_category;
+            // увеличиваем вес
+            let _ = cat;
+        }
+        if let Some(entry) = bias.iter_mut().find(|(c, _)| *c == p.fav_category) {
+            entry.1 += 1.5;
+        } else {
+            bias.push((p.fav_category, 1.5));
+        }
+        if let Some(role) = p.role {
+            if let Some(cat) = role.food_bias() {
+                if let Some(entry) = bias.iter_mut().find(|(c, _)| *c == cat) {
+                    entry.1 += 3.0;
+                } else {
+                    bias.push((cat, 3.0));
+                }
+            }
+        }
+    }
+    bias
+}
+
 pub fn describe_loot(loot: &[(Resource, u32)]) -> String {
     if loot.is_empty() {
         return "ничего".to_string();
@@ -1783,6 +1933,11 @@ mod tests {
         }
         gs.pets[0].id = 100;
         gs.squads[0].members = vec![100, 101, 102];
+        for (id, n) in [("chicken", 5), ("carrot", 5), ("apple", 5), ("rice", 5)] {
+            if let Some(i) = crate::data::food_index(id) {
+                gs.player.inventory.add_food(i, n);
+            }
+        }
         gs
     }
 
@@ -1815,21 +1970,20 @@ mod tests {
     #[test]
     fn care_consumes_resources() {
         let mut gs = game_with_pets();
-        let food_before = gs.player.inventory.count(Resource::Food);
+        let food_before = gs.player.inventory.total_food();
         gs.pets[0].care.satiety = 10.0;
         gs.feed(100).unwrap();
-        assert_eq!(gs.player.inventory.count(Resource::Food), food_before - 1);
+        assert_eq!(gs.player.inventory.total_food(), food_before - 1);
         assert!(gs.pets[0].care.satiety > 10.0);
     }
 
     #[test]
     fn feeding_without_food_fails() {
         let mut gs = game_with_pets();
-        gs.player
-            .inventory
-            .take(Resource::Food, gs.player.inventory.count(Resource::Food));
+        let total = gs.player.inventory.total_food();
+        gs.player.inventory.take_any_food(total, None);
         assert!(gs.feed(100).is_err());
-        assert!(gs.player.inventory.count(Resource::Food) == 0);
+        assert_eq!(gs.player.inventory.total_food(), 0);
     }
 
     #[test]
@@ -1853,11 +2007,11 @@ mod tests {
     #[test]
     fn training_grants_exp_and_costs() {
         let mut gs = game_with_pets();
-        let food = gs.player.inventory.count(Resource::Food);
+        let food = gs.player.inventory.total_food();
         gs.pets[0].level = 1;
         gs.train(100).unwrap();
         assert!(gs.pets[0].level >= 2);
-        assert_eq!(gs.player.inventory.count(Resource::Food), food - 2);
+        assert_eq!(gs.player.inventory.total_food(), food - 2);
     }
 
     #[test]

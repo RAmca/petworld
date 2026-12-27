@@ -47,7 +47,8 @@ fn egg_to_battle_to_expedition_to_save() {
 
     // качаем до эволюции
     for _ in 0..8 {
-        gs.player.inventory.add(Resource::Food, 2);
+        gs.player.inventory.add_food(0, 1);
+        gs.player.inventory.add_food(10, 1);
         gs.player.inventory.add(Resource::Water, 2);
         gs.player.inventory.add_coins(30);
         gs.train(pet_id).unwrap();
@@ -242,6 +243,8 @@ fn ui_renders_all_screens_without_panic() {
         lineage: 0.0,
         parents: None,
         parent_names: None,
+        fav_category: petworld::data::FoodCategory::Meat,
+        fav_item: 0,
         barren: false,
     });
     gs.start_expedition(0, 0, vec![dark], gs.last_tick).unwrap();
@@ -555,6 +558,8 @@ fn ui_renders_altar_branch_and_all_new_screens() {
         lineage: 0.0,
         parents: None,
         parent_names: None,
+        fav_category: petworld::data::FoodCategory::Meat,
+        fav_item: 0,
         barren: false,
     });
     gs.event = Some(petworld::events::WorldEvent {
@@ -576,6 +581,7 @@ fn ui_renders_altar_branch_and_all_new_screens() {
         Screen::Shop,
         Screen::Incubator,
         Screen::Storage,
+        Screen::Feed(a),
         Screen::Altar,
         Screen::Branch(a),
         Screen::Help,
@@ -674,6 +680,8 @@ fn barren_egg_hatches_into_nothing() {
         lineage: 0.0,
         parents: None,
         parent_names: None,
+        fav_category: petworld::data::FoodCategory::Meat,
+        fav_item: 0,
         barren: true,
     });
     let id = gs.eggs[0].id;
@@ -704,4 +712,47 @@ fn children_inherit_lineage() {
     );
     assert!(egg.parents.is_some());
     assert!(egg.parent_names.is_some());
+}
+
+#[test]
+fn favorite_food_gives_more_joy() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Fire, 5, 2);
+    if let Some(p) = gs.pet_mut(id) {
+        p.fav_category = petworld::data::FoodCategory::Sweets;
+        p.fav_item = 44; // пирожное
+    }
+    let fav = 44usize;
+    let other = 45usize; // конфета: та же категория, но не любимая
+    gs.player.inventory.add_food(fav, 1);
+    gs.player.inventory.add_food(other, 1);
+    if let Some(p) = gs.pet_mut(id) {
+        p.care.joy = 10.0;
+    }
+    let joy0 = gs.pet(id).unwrap().care.joy;
+    gs.feed_food(id, other).unwrap();
+    let joy_other = gs.pet(id).unwrap().care.joy - joy0;
+    let joy1 = gs.pet(id).unwrap().care.joy;
+    gs.feed_food(id, fav).unwrap();
+    let joy_fav = gs.pet(id).unwrap().care.joy - joy1;
+    assert!(
+        joy_fav > joy_other,
+        "любимое должно радовать сильнее: {} vs {}",
+        joy_fav,
+        joy_other
+    );
+}
+
+#[test]
+fn kitchen_cooks_dishes() {
+    let mut gs = fresh_game();
+    // по одному продукту мяса и овощей
+    gs.player.inventory.add_food(0, 1);
+    gs.player.inventory.add_food(10, 1);
+    gs.cook(0).unwrap();
+    assert_eq!(gs.player.inventory.dish_count(0), 1);
+    let id = add_pet(&mut gs, Element::Fire, 5, 2);
+    let joy = gs.pet(id).unwrap().care.joy;
+    gs.feed_dish(id, 0).unwrap();
+    assert!(gs.pet(id).unwrap().care.joy > joy);
 }

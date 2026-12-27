@@ -193,6 +193,18 @@ impl Expedition {
             }
         }
 
+        // --- бонусы собирательных ролей ---
+        for (res, n) in out.loot.iter_mut() {
+            let bonus: f32 = pets
+                .iter()
+                .filter_map(|p| p.role)
+                .map(|r| r.expedition_bonus(*res))
+                .sum();
+            if bonus > 0.0 {
+                *n = ((*n as f32) * (1.0 + bonus)).round() as u32;
+            }
+        }
+
         // --- монеты и опыт ---
         out.coins = ((8.0 + avg_level * 1.5) * mult * (0.9 + rng.frange(0.0, 0.2))) as u64;
         out.exp = ((6.0 + avg_level * 2.5) * mult) as u32;

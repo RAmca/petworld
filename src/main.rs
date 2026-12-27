@@ -267,6 +267,16 @@ fn demo_state() -> GameState {
     };
     let _ = (moss, spark, aurora_id);
 
+    for (id, role) in [
+        (blaz, petworld::pet::Role::Warrior),
+        (tide, petworld::pet::Role::Hunter),
+        (umbra, petworld::pet::Role::Assassin),
+        (moss, petworld::pet::Role::Forager),
+    ] {
+        if let Some(p) = gs.pets.iter_mut().find(|p| p.id == id) {
+            p.role = Some(role);
+        }
+    }
     gs.squads.push(Squad {
         name: "Основной".to_string(),
         members: vec![blaz, tide, umbra],
@@ -279,7 +289,20 @@ fn demo_state() -> GameState {
     gs.active_squad = 0;
 
     gs.player.inventory.add_coins(1_240);
-    gs.player.inventory.add(Resource::Food, 14);
+    for (id, n) in [
+        ("beef", 6),
+        ("chicken", 4),
+        ("carrot", 5),
+        ("apple", 4),
+        ("rice", 4),
+        ("honey", 2),
+    ] {
+        if let Some(i) = petworld::data::food_index(id) {
+            gs.player.inventory.add_food(i, n);
+        }
+    }
+    gs.player.inventory.add_dish(0, 1);
+    gs.player.inventory.add_dish(2, 1);
     gs.player.inventory.add(Resource::Water, 9);
     gs.player.inventory.add(Resource::Herb, 5);
     gs.player.inventory.add(Resource::Ore, 3);
@@ -311,6 +334,8 @@ fn demo_state() -> GameState {
         lineage: 0.0,
         parents: None,
         parent_names: None,
+        fav_category: petworld::data::FoodCategory::Meat,
+        fav_item: 0,
         barren: false,
     });
     let egg_b = gs.new_id();
@@ -326,6 +351,8 @@ fn demo_state() -> GameState {
         lineage: 0.05,
         parents: None,
         parent_names: None,
+        fav_category: petworld::data::FoodCategory::Meat,
+        fav_item: 0,
         barren: false,
     });
 

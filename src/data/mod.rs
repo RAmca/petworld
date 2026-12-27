@@ -1,10 +1,15 @@
 pub mod abilities;
+pub mod food;
 pub mod items;
 pub mod species;
 pub mod zones;
 
 pub use abilities::{
     ability, ability_index, hate_ability_for, species_abilities, AbilityDef, Effect,
+};
+pub use food::{
+    by_category as foods_by_category, dish, food, food_index, DishDef, FoodCategory, FoodDef,
+    DISHES, FOODS,
 };
 pub use items::{
     artifact, egg_price, expedition_kind, random_artifact, toy, Artifact, ExpeditionKind, Focus,

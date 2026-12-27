@@ -10,6 +10,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use crate::battle::{BattleKind, Outcome};
+use crate::data::food::{FoodCategory, DISHES, FOODS};
 use crate::data::items::{Potion, Resource, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE};
 use crate::data::ZONES;
 use crate::events::EVENTS;
@@ -37,6 +38,7 @@ pub enum Screen {
     Shop,
     Incubator,
     Storage,
+    Feed(u64),
     Altar,
     Branch(u64),
     Help,
@@ -211,8 +213,8 @@ impl App {
                 "{} {}  {} {}  {} {}  {} {}",
                 c("¤", YELLOW),
                 c(inv.coins.to_string(), YELLOW),
-                c("еда", GRAY),
-                inv.count(Resource::Food),
+                c("продукты", GRAY),
+                inv.total_food(),
                 c("вода", GRAY),
                 inv.count(Resource::Water),
                 c("✧", MAGENTA),
@@ -244,7 +246,7 @@ impl App {
             Screen::PetDetail(_) => vec![
                 "[f] кормить · [w] поить · [p] играть · [t] погладить · [m] помыть",
                 "[s] сон · [g] тренировка · [y] игрушка · [u] приём · [k] реликвия",
-                "[e] эволюция · [r] имя · [c] наказать · [i] зелье · [z] зум · [b] назад",
+                "[e] эволюция · [r] имя · [c] наказать · [i] зелье · [d] N блюдо · [z] зум · [b] назад",
             ],
             Screen::Squad => {
                 vec!["цифры — вкл/выкл питомца · [a] отряд · [c] имя отряда · [b] назад"]
@@ -273,7 +275,12 @@ impl App {
                 vec!["[1-9] купить · [h] часовые · [d] дневные · [s] продажа · [b] назад"]
             }
             Screen::Incubator => vec!["[1-9] вылупить · [u] ускорить · [g] гача-яйцо · [b] назад"],
-            Screen::Storage => vec!["[b] назад · [m] меню"],
+            Screen::Storage => vec![
+                "[c] N — приготовить блюдо · [b] назад · [m] меню",
+            ],
+            Screen::Feed(_) => vec![
+                "цифра + Enter — покормить · [b] назад",
+            ],
             Screen::Altar => vec![
                 "[b] A B — скрестить · [r] ритуал стихии · цифры — выбрать питомца",
                 "[b] назад · [m] меню",
@@ -300,6 +307,7 @@ impl App {
             Screen::Shop => self.view_shop(width),
             Screen::Incubator => self.view_incubator(width),
             Screen::Storage => self.view_storage(width),
+            Screen::Feed(id) => self.view_feed(*id, width),
             Screen::Altar => self.view_altar(width),
             Screen::Branch(id) => self.view_branch(*id, width),
             Screen::Help => self.view_help(width),
@@ -673,6 +681,21 @@ impl App {
                 format!("{}/{}", pet.exp, need)
             }
         ));
+        let (fav_cat, fav_item) = pet.favorite_food();
+        right.push(format!(
+            "{} {}",
+            c("Роль:", GRAY),
+            match pet.role {
+                Some(r) => format!("{} {}", c(r.name(), r.color()), dim(r.desc())),
+                None => dim("определится на эволюции"),
+            }
+        ));
+        right.push(format!(
+            "{} {} · обожает {}",
+            c("Любит:", GRAY),
+            c(fav_cat.name(), fav_cat.color()),
+            c(fav_item.name, fav_cat.color())
+        ));
         right.push(String::new());
         right.push(self.care_row("Сытость", pet.care.satiety, YELLOW));
         right.push(self.care_row("Жажда", pet.care.hydration, BLUE));
@@ -872,6 +895,25 @@ impl App {
             out.push(dim("Зелий нет."));
         } else {
             out.push(potions.join("  "));
+        }
+
+        let dishes: Vec<String> = crate::data::DISHES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.gs.player.inventory.dish_count(*i) > 0)
+            .map(|(i, d)| {
+                format!(
+                    "{} {}×{}",
+                    c(format!("d{}", i + 1), DARKGRAY),
+                    d.name,
+                    self.gs.player.inventory.dish_count(i)
+                )
+            })
+            .collect();
+        if !dishes.is_empty() {
+            out.push(String::new());
+            out.push(section("Блюда с кухни", width));
+            out.push(dishes.join("  "));
         }
 
         out.push(String::new());
@@ -1416,6 +1458,9 @@ impl App {
                 out.push(deals);
                 out.push(String::new());
                 for (i, res) in Resource::ALL.iter().enumerate() {
+                    if *res == Resource::Food {
+                        continue;
+                    }
                     let count = gs.player.inventory.count(*res);
                     let price = gs.shop.sell_price(*res);
                     out.push(format!(
@@ -1498,6 +1543,9 @@ impl App {
         let mut out = Vec::new();
         out.push(section("Склад", width));
         for res in Resource::ALL {
+            if res == Resource::Food {
+                continue;
+            }
             out.push(format!(
                 "{} {} {}",
                 c(res.glyph(), res.color()),
@@ -1552,6 +1600,55 @@ impl App {
                     ));
                 }
             }
+        }
+
+        out.push(String::new());
+        out.push(section("Продукты", width));
+        for cat in FoodCategory::ALL {
+            let count: u32 = FOODS
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.category == cat)
+                .map(|(i, _)| gs.player.inventory.food_count(i))
+                .sum();
+            out.push(format!(
+                "{} {} {}",
+                c("●", cat.color()),
+                pad_right(&c(cat.name(), cat.color()), 16),
+                c(format!("{} шт.", count), WHITE)
+            ));
+        }
+        if gs.player.inventory.total_dishes() > 0 {
+            out.push(format!(
+                "{} {}",
+                c("Блюда:", GRAY),
+                crate::data::DISHES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| gs.player.inventory.dish_count(*i) > 0)
+                    .map(|(i, d)| format!("{} ×{}", d.name, gs.player.inventory.dish_count(i)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+
+        out.push(String::new());
+        out.push(section("Кухня", width));
+        for (i, d) in DISHES.iter().enumerate() {
+            let need: Vec<String> = d.requires.iter().map(|c| c.name().to_string()).collect();
+            out.push(format!(
+                "{} {} {}",
+                c(format!("[c{}]", i + 1), DARKGRAY),
+                pad_right(d.name, 20),
+                dim(format!(
+                    "{} → +{:.0} сыт, +{:.0} радости, +{:.0} здор., +{:.0} связи",
+                    need.join(" + "),
+                    d.satiety,
+                    d.joy,
+                    d.health,
+                    d.bond
+                ))
+            ));
         }
 
         out.push(String::new());
@@ -1658,6 +1755,7 @@ impl App {
             Screen::Shop => self.handle_shop(cmd, &tokens),
             Screen::Incubator => self.handle_incubator(cmd, &tokens),
             Screen::Storage => self.handle_storage(cmd, &tokens),
+            Screen::Feed(id) => self.handle_feed(id, cmd, &tokens),
             Screen::Altar => self.handle_altar(cmd, &tokens),
             Screen::Branch(id) => self.handle_branch(id, cmd, &tokens),
             Screen::Battle => {}
@@ -1713,8 +1811,20 @@ impl App {
         match cmd {
             "b" | "z" => self.screen = Screen::Pets,
             "f" => {
-                let r = self.gs.feed(pet_id);
-                self.report(r)
+                self.screen = Screen::Feed(pet_id);
+                self.message = None;
+            }
+            "d" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0 {
+                    self.err("Использование: d НОМЕР_БЛЮДА".to_string());
+                } else {
+                    let r = self.gs.feed_dish(pet_id, n - 1);
+                    self.report(r);
+                }
             }
             "w" => {
                 let r = self.gs.water(pet_id);
@@ -2172,9 +2282,109 @@ impl App {
         }
     }
 
-    fn handle_storage(&mut self, cmd: &str, _tokens: &[String]) {
+    fn handle_storage(&mut self, cmd: &str, tokens: &[String]) {
+        match cmd {
+            "b" => self.screen = Screen::Main,
+            "c" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0 {
+                    self.err("Использование: c НОМЕР_РЕЦЕПТА".to_string());
+                } else {
+                    let r = self.gs.cook(n - 1);
+                    self.report(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view_feed(&self, pet_id: u64, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let mut out = Vec::new();
+        let Some(pet) = gs.pet(pet_id) else {
+            out.push(c("Питомец не найден.", RED));
+            return out;
+        };
+        out.push(section(
+            &format!("Кормление: {}", pet.display_name()),
+            width,
+        ));
+        let (cat, item) = pet.favorite_food();
+        out.push(format!(
+            "{} {} {} · {} {} {}",
+            c("Любит:", GRAY),
+            c(cat.name(), cat.color()),
+            dim("(в целом)"),
+            c("обожает:", GRAY),
+            c(item.name, cat.color()),
+            dim("(особенно)")
+        ));
+        out.push(format!(
+            "{} {} {}",
+            c("Сытость", GRAY),
+            bar(pet.care.satiety, 100.0, 18, YELLOW),
+            c(format!("{:.0}", pet.care.satiety), YELLOW)
+        ));
+        out.push(String::new());
+        let list = owned_foods(gs, pet);
+        if list.is_empty() {
+            out.push(c(
+                "Продуктов нет — отправьте отряд в поход или загляните в магазин.",
+                YELLOW,
+            ));
+        } else {
+            for (n, idx) in list.iter().enumerate() {
+                let f = &FOODS[*idx];
+                let count = gs.player.inventory.food_count(*idx);
+                let mark = if *idx == pet.fav_item as usize {
+                    c(" ★ обожает", GOLD)
+                } else if f.category == pet.fav_category {
+                    c(" ♥ любит", PINK)
+                } else {
+                    String::new()
+                };
+                out.push(format!(
+                    "{} {} {} {}",
+                    c(format!("[{}]", n + 1), DARKGRAY),
+                    pad_right(&c(f.name, f.category.color()), 18),
+                    dim(format!(
+                        "×{} · {} · +{:.0} сыт, +{:.0} радости",
+                        count,
+                        f.category.name(),
+                        f.satiety,
+                        f.joy
+                    )),
+                    mark
+                ));
+            }
+        }
+        out.push(String::new());
+        out.push(dim(
+            "Введите номер и нажмите Enter (или кликните по метке). [b] — назад.",
+        ));
+        out
+    }
+
+    fn handle_feed(&mut self, pet_id: u64, cmd: &str, _tokens: &[String]) {
         if cmd == "b" {
-            self.screen = Screen::Main;
+            self.screen = Screen::PetDetail(pet_id);
+            return;
+        }
+        if let Ok(n) = cmd.parse::<usize>() {
+            let Some(pet) = self.gs.pet(pet_id).cloned() else {
+                self.screen = Screen::Pets;
+                return;
+            };
+            let list = owned_foods(&self.gs, &pet);
+            if n == 0 || n > list.len() {
+                self.err("Нет такого продукта.".to_string());
+                return;
+            }
+            let r = self.gs.feed_food(pet_id, list[n - 1]);
+            self.report(r);
         }
     }
 
@@ -2223,6 +2433,10 @@ impl App {
             frames.push(("Походы".to_string(), app.render()));
             app.screen = Screen::Incubator;
             frames.push(("Инкубатор".to_string(), app.render()));
+            app.screen = Screen::Storage;
+            frames.push(("Склад и кухня".to_string(), app.render()));
+            app.screen = Screen::Feed(gs.pets[0].id);
+            frames.push(("Кормление".to_string(), app.render()));
             app.screen = Screen::Altar;
             frames.push(("Алтарь".to_string(), app.render()));
             if let Some(pet) = gs
@@ -2401,6 +2615,11 @@ impl App {
             self.running = false;
             return;
         }
+        if ch.is_ascii_digit() && matches!(self.screen, Screen::Feed(_)) {
+            self.input.push(ch);
+            self.input_mode = true;
+            return;
+        }
         if ch.is_ascii_digit() || self.is_instant(ch) {
             self.dispatch(&ch.to_string());
         } else if ch.is_alphabetic() {
@@ -2420,7 +2639,8 @@ impl App {
             Screen::Expeditions => "b".contains(ch),
             Screen::Shop => "hdsb".contains(ch),
             Screen::Incubator => "gb".contains(ch),
-            Screen::Storage => "bm".contains(ch),
+            Screen::Storage => "bmc".contains(ch),
+            Screen::Feed(_) => "b".contains(ch),
             Screen::Altar => "bm".contains(ch),
             Screen::Branch(_) => "b".contains(ch),
             Screen::Help => "b".contains(ch),
@@ -2839,6 +3059,25 @@ fn artifact_bonus_line(art: &crate::data::Artifact) -> String {
         parts.push(format!("крит {:+.0}%", art.crit));
     }
     format!("[{}]", parts.join(", "))
+}
+
+/// Продукты, которые есть в запасах: сначала любимые, потом остальные.
+fn owned_foods(gs: &GameState, pet: &crate::pet::Pet) -> Vec<usize> {
+    let mut list: Vec<usize> = (0..FOODS.len())
+        .filter(|i| gs.player.inventory.food_count(*i) > 0)
+        .collect();
+    list.sort_by_key(|i| {
+        let f = &FOODS[*i];
+        let rank = if *i == pet.fav_item as usize {
+            0
+        } else if f.category == pet.fav_category {
+            1
+        } else {
+            2
+        };
+        (rank, f.category.idx(), *i)
+    });
+    list
 }
 
 /// Найти кликабельные области в готовом кадре.
