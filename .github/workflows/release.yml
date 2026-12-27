@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза (например v0.6.0)"
+        required: true
+        default: "v0.6.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Сборка (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: petworld-linux-x86_64
+          - os: windows-latest
+            artifact: petworld-windows-x86_64.exe
+          - os: macos-latest
+            artifact: petworld-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Сборка
+        run: cargo build --release
+
+      - name: Переименовать (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: cp target/release/petworld "${{ matrix.artifact }}"
+
+      - name: Переименовать (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: cp target/release/petworld.exe "${{ matrix.artifact }}"
+
+      - name: Загрузить в релиз
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes "PetWorld $TAG"
+          fi
+          gh release upload "$TAG" "${{ matrix.artifact }}" --clobber
