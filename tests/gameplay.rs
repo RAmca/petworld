@@ -772,3 +772,58 @@ fn kitchen_cooks_dishes() {
     gs.feed_dish(id, 0).unwrap();
     assert!(gs.pet(id).unwrap().care.joy > joy);
 }
+
+#[test]
+fn expedition_brings_food_for_the_kitchen() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Nature, 20, 3);
+    let now = gs.last_tick;
+    gs.start_expedition(0, 1, vec![id], now).unwrap();
+    let exp_id = gs.expeditions[0].id;
+    let finish = now + EXPEDITION_DURATIONS[1].0 + 5;
+    gs.last_tick = finish;
+    gs.expeditions[0].started = now;
+    gs.claim_expedition(exp_id, finish).unwrap();
+    let foods: u32 = (0..petworld::data::FOODS.len())
+        .map(|i| gs.player.inventory.food_count(i))
+        .sum();
+    assert!(foods >= 3, "поход должен принести продукты, а принёс {}", foods);
+}
+
+#[test]
+fn favourite_dish_gives_more_joy_than_plain_food() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Fire, 10, 2);
+    let dish = gs.pet(id).unwrap().fav_dish as usize;
+    gs.player.inventory.add_dish(dish, 1);
+    let before = gs.pet(id).unwrap().care.joy;
+    gs.feed_dish(id, dish).unwrap();
+    let with_dish = gs.pet(id).unwrap().care.joy - before;
+    assert!(with_dish >= 14.0, "любимое блюдо должно радовать сильнее, +{}", with_dish);
+}
+
+#[test]
+fn hated_food_raises_hate_meter() {
+    let mut gs = fresh_game();
+    let id = add_pet(&mut gs, Element::Dark, 10, 2);
+    let hated = gs.pet(id).unwrap().hate_item as usize;
+    gs.player.inventory.add_food(hated, 1);
+    let before = gs.pet(id).unwrap().hate_meter;
+    gs.feed_food(id, hated).unwrap();
+    let after = gs.pet(id).unwrap().hate_meter;
+    assert!(after > before, "ненавистная еда должна растить ненависть");
+}
+
+#[test]
+fn own_abilities_are_unique_per_species() {
+    use petworld::data::own_abilities;
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    for idx in 0..petworld::data::SPECIES.len() {
+        let own = own_abilities(idx);
+        assert_eq!(own.len(), 3, "у вида {} должно быть три личных приёма", idx);
+        for a in own {
+            assert!(seen.insert(a.id), "приём {} встречается у двух видов", a.id);
+        }
+    }
+}
