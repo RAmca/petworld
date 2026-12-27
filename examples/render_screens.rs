@@ -59,6 +59,7 @@ fn main() {
             "deals" => Screen::Deals,
             "main" => Screen::Main,
             "pets" => Screen::Pets,
+            "help" => Screen::Help,
             other => {
                 eprintln!("неизвестный экран: {other}");
                 continue;
