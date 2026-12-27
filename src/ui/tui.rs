@@ -92,9 +92,41 @@ pub struct ConsoleMode {
     output: u32,
 }
 
+/// Раскладка структур консольного API.
+///
+/// Объявлены без `cfg(windows)`, чтобы тест на размеры и смещения полей
+/// работал на любой платформе: ошибка в раскладке ломает разбор клавиш,
+/// а проверить её на Linux иначе нечем.
+#[allow(dead_code)]
+pub mod win_types {
+    /// KEY_EVENT_RECORD из INPUT_RECORD: поля идут подряд, каждое выровнено
+    /// по своему размеру. `bKeyDown` — это BOOL (4 байта), а не WORD, поэтому
+    /// его нельзя раскладывать на два слова.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct KeyEventRecord {
+        pub down: i32,
+        pub repeat: u16,
+        pub vk: u16,
+        pub scan: u16,
+        pub ch: u16,
+        pub state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct InputRecord {
+        pub event_type: u16,
+        pub _pad: u16,
+        pub key: KeyEventRecord,
+    }
+
+    pub const KEY_EVENT: u16 = 0x0001;
+}
+
 #[cfg(windows)]
 mod win {
-    use std::os::windows::io::AsRawHandle;
+    pub use super::win_types::{InputRecord, KeyEventRecord, KEY_EVENT};
 
     #[repr(C)]
     #[derive(Default)]
@@ -189,15 +221,6 @@ mod win {
         Some((rows, cols))
     }
 
-    // Потоковый ввод на Windows: ждём по одному событию консоли.
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct InputRecord {
-        pub event_type: u16,
-        pub _pad: u16,
-        pub data: [u16; 8],
-    }
-
     pub const KEY_EVENT: u16 = 0x0001;
 
     #[link(name = "kernel32")]
@@ -210,21 +233,25 @@ mod win {
         ) -> i32;
     }
 
+    /// Прочитать одно событие консоли. Возвращает (VK, символ, повтор)
+    /// только для нажатий клавиш; всё остальное (мышь, изменение окна,
+    /// отпускание) пропускается вызывающей стороной.
     pub fn read_key() -> Option<(u16, u16, u16)> {
-        let mut rec = InputRecord::default();
-        let mut read = 0u32;
-        if unsafe { ReadConsoleInputW(input_handle(), &mut rec, 1, &mut read) } == 0 {
-            return None;
+        for _ in 0..32 {
+            let mut rec = InputRecord::default();
+            let mut read = 0u32;
+            if unsafe { ReadConsoleInputW(input_handle(), &mut rec, 1, &mut read) } == 0 {
+                return None;
+            }
+            if read == 0 || rec.event_type != KEY_EVENT {
+                continue;
+            }
+            if rec.key.down == 0 {
+                continue;
+            }
+            return Some((rec.key.vk, rec.key.ch, rec.key.repeat.max(1)));
         }
-        if read == 0 || rec.event_type != KEY_EVENT {
-            return None;
-        }
-        // data: [key_down, repeat, virtual_key, unicode_char, control_state]
-        let down = rec.data[0];
-        if down == 0 {
-            return None;
-        }
-        Some((rec.data[2], rec.data[3], rec.data[1]))
+        None
     }
 
     pub fn enable_vt() -> bool {
@@ -694,5 +721,19 @@ mod tests {
     fn backspace_and_esc() {
         assert_eq!(keys(b"\x7f"), vec![Event::Key(Key::Backspace)]);
         assert_eq!(keys(b"\x1b"), vec![Event::Key(Key::Esc)]);
+    }
+
+    #[test]
+    fn input_record_matches_windows_layout() {
+        // INPUT_RECORD на 64-битной Windows — 20 байт: 2 байта типа + 2 выравнивания
+        // + KEY_EVENT_RECORD (4 + 2 + 2 + 2 + 2 + 4 = 16).
+        use super::win_types::{InputRecord, KeyEventRecord};
+        assert_eq!(std::mem::size_of::<InputRecord>(), 20);
+        assert_eq!(std::mem::size_of::<KeyEventRecord>(), 16);
+        assert_eq!(std::mem::offset_of!(InputRecord, key), 4);
+        assert_eq!(std::mem::offset_of!(KeyEventRecord, down), 0);
+        assert_eq!(std::mem::offset_of!(KeyEventRecord, repeat), 4);
+        assert_eq!(std::mem::offset_of!(KeyEventRecord, vk), 6);
+        assert_eq!(std::mem::offset_of!(KeyEventRecord, ch), 10);
     }
 }
