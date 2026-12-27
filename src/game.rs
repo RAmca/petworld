@@ -416,11 +416,25 @@ impl GameState {
         let category = def.category;
         let satiety = def.satiety;
         let joy = def.joy;
+        let aversion = def.aversion;
         self.care_step(pet_id, |p| {
             p.care.satiety += satiety;
             p.care.joy += joy;
             let mut msg = format!("{} ест «{}».", p.display_name(), def.name);
-            if p.fav_item as usize == food_idx {
+            if p.hate_item as usize == food_idx {
+                // самая нелюбимая еда: радость падает, растёт ненависть
+                let hurt = 14.0 + aversion * 18.0;
+                p.care.joy -= hurt;
+                p.hate_meter = (p.hate_meter + 6.0 + aversion * 8.0).min(100.0);
+                p.bond = (p.bond - 2.5).max(0.0);
+                p.neglect_secs += 900.0 * (1.0 + aversion as f64);
+                msg.push_str(&format!(
+                    " {} морщится: «{}»? Ненавижу! Ненависть +{:.0}.",
+                    p.display_name(),
+                    def.name,
+                    6.0 + aversion * 8.0
+                ));
+            } else if p.fav_item as usize == food_idx {
                 p.care.joy += 20.0;
                 p.bond = (p.bond + 3.0).min(100.0);
                 p.hate_meter = (p.hate_meter - 1.0).max(0.0);
@@ -431,6 +445,12 @@ impl GameState {
                 msg.push_str(" Любимая категория — доволен.");
             } else {
                 p.bond = (p.bond + 0.3).min(100.0);
+                // даже «никакая» еда бывает неприятной на вкус
+                if aversion > 0.45 {
+                    p.care.joy -= 4.0 * aversion;
+                    p.hate_meter = (p.hate_meter + 1.2).min(100.0);
+                    msg.push_str(" Съел без удовольствия.");
+                }
             }
             Ok(msg)
         })
@@ -464,7 +484,18 @@ impl GameState {
             p.care.health += health;
             p.bond = (p.bond + bond).min(100.0);
             p.hate_meter = (p.hate_meter - 2.0).max(0.0);
-            Ok(format!("{} с аппетитом ест «{}».", p.display_name(), name))
+            if p.fav_dish as usize == dish_idx {
+                p.care.joy += 14.0;
+                p.bond = (p.bond + 4.0).min(100.0);
+                p.hate_meter = (p.hate_meter - 4.0).max(0.0);
+                Ok(format!(
+                    "{} пробует «{}» и млеет: это же любимое блюдо!",
+                    p.display_name(),
+                    name
+                ))
+            } else {
+                Ok(format!("{} с аппетитом ест «{}».", p.display_name(), name))
+            }
         })
     }
 

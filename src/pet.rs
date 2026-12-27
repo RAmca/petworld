@@ -1,7 +1,7 @@
 //! Питомец: характеристики, уход, опыт, эволюции и «характер».
 
 use crate::data::abilities::{self, AbilityDef};
-use crate::data::food::{category_start, FoodCategory, FOODS};
+use crate::data::food::{category_start, FoodCategory, DISHES, FOODS};
 use crate::data::items::{Resource, TOYS};
 use crate::data::species::{self, Species};
 use crate::element::Element;
@@ -411,6 +411,10 @@ pub struct Pet {
     /// Любимая категория еды и любимый продукт.
     pub fav_category: FoodCategory,
     pub fav_item: u8,
+    /// Любимое блюдо с кухни (индекс в `DISHES`).
+    pub fav_dish: u8,
+    /// Нелюбимый продукт: от него растёт ненависть.
+    pub hate_item: u8,
     /// Роль, выбранная по юному опыту.
     pub role: Option<Role>,
     pub juvenile_battles: u32,
@@ -449,6 +453,8 @@ pub struct Pet {
     pub play_sessions: u32,
     pub eggs_hatched: u32,
     pub total_exp: u64,
+    /// Последний уровень, на котором пересобирался набор приёмов.
+    pub kit_level: u32,
 }
 
 impl Pet {
@@ -457,12 +463,17 @@ impl Pet {
         let sex = if id % 2 == 0 { Sex::Female } else { Sex::Male };
         let fav_category = FoodCategory::ALL[(id as usize * 3 + species_idx) % 5];
         let fav_item = (category_start(fav_category) + (id as usize * 7) % 10) as u8;
+        let fav_dish = ((id * 11 + species_idx as u64 * 5) % DISHES.len() as u64) as u8;
+        let hate_base = (fav_item as usize + 17 + species_idx * 3) % FOODS.len();
+        let hate_item = hate_base as u8;
         let mut pet = Pet {
             id,
             species: species_idx,
             sex,
             fav_category,
             fav_item,
+            fav_dish,
+            hate_item,
             role: None,
             juvenile_battles: 0,
             juvenile_expedition_secs: 0,
@@ -493,6 +504,7 @@ impl Pet {
             play_sessions: 0,
             eggs_hatched: 0,
             total_exp: 0,
+            kit_level: 0,
         };
         // младенец уже знает первый приём
         pet.refresh_abilities();
@@ -633,6 +645,21 @@ impl Pet {
         (self.fav_category, item)
     }
 
+    /// Любимое блюдо с кухни.
+    pub fn favorite_dish(&self) -> &'static crate::data::DishDef {
+        &DISHES[(self.fav_dish as usize) % DISHES.len()]
+    }
+
+    /// Продукт, который питомец ненавидит.
+    pub fn hated_food(&self) -> &'static crate::data::FoodDef {
+        &FOODS[(self.hate_item as usize) % FOODS.len()]
+    }
+
+    /// Номер яруса личного приёма (набор заполняется к прайм-форме).
+    pub fn own_turn(&self) -> usize {
+        ((self.id as u32) ^ self.species as u32) as usize % 3
+    }
+
     pub fn power(&self) -> i32 {
         self.stats().power()
     }
@@ -765,27 +792,95 @@ impl Pet {
 
     /// Выдать все доступные приёмы. Возвращает названия новых.
     pub fn refresh_abilities(&mut self) -> Vec<&'static str> {
+        let previous: Vec<&'static str> = self.abilities.iter().map(|a| a.id).collect();
+        let kit = self.build_kit();
+        let mut next: Vec<AbilityInstance> = Vec::new();
         let mut learned = Vec::new();
-        for def in abilities::ABILITIES {
-            if def.element != self.element() {
-                continue;
+        for def in kit {
+            // сохраняем прокачанные уровни уже знакомых приёмов
+            let level = self
+                .abilities
+                .iter()
+                .find(|a| a.id == def.id)
+                .map(|a| a.level)
+                .unwrap_or(1);
+            if !previous.contains(&def.id) {
+                learned.push(def.name);
             }
-            if def.hate_only != self.hate {
-                continue;
-            }
-            if def.learn_level > self.level || def.stage_req > self.stage {
-                continue;
-            }
-            if self.abilities.iter().any(|a| a.id == def.id) {
-                continue;
-            }
-            self.abilities.push(AbilityInstance {
+            next.push(AbilityInstance {
                 id: def.id,
-                level: 1,
+                level,
             });
-            learned.push(def.name);
         }
+        self.abilities = next;
+        self.kit_level = self.level;
         learned
+    }
+
+    /// Собрать набор приёмов на текущем уровне.
+    ///
+    /// До прайм-формы слотов меньше: младенец пользуется одним приёмом,
+    /// подросток двумя, «рассвет сил» тремя. На каждом шаге набор
+    /// пересобирается детерминированно от вечного id питомца, поэтому
+    /// личный приём может появиться на любом уровне: он не «первый по
+    /// списку», а выпадает в случайный слот.
+    pub fn build_kit(&self) -> Vec<&'static AbilityDef> {
+        if self.stage < 2 {
+            return Vec::new();
+        }
+        // Слоты открываются и по стадии, и по уровню: младенец обходится
+        // одним приёмом, подросток двумя, «рассвет сил» и прайм — тремя.
+        const SLOT_LEVELS: [u32; 3] = [1, 10, 22];
+        let stage_slots = match self.stage {
+            0..=2 => 1,
+            3 => 2,
+            _ => 3,
+        };
+        let by_level = SLOT_LEVELS.iter().filter(|l| **l <= self.level).count();
+        let slots = stage_slots.min(by_level);
+        if slots == 0 {
+            return Vec::new();
+        }
+        let element = self.element();
+        let mut pool: Vec<&'static AbilityDef> = abilities::ABILITIES
+            .iter()
+            .filter(|def| {
+                def.species.is_none()
+                    && def.element == element
+                    && def.hate_only == self.hate
+                    && def.learn_level <= self.level
+                    && def.stage_req <= self.stage
+            })
+            .collect();
+        let own: Vec<&'static AbilityDef> = crate::data::own::own_abilities(self.species)
+            .iter()
+            .filter(|def| def.learn_level <= self.level && def.stage_req <= self.stage)
+            .collect();
+        pool.extend(own.iter().copied());
+        // Порядок зависит только от личности питомца, но не от уровня,
+        // поэтому набор не «прыгает» при каждом повышении уровня.
+        let mut rng = crate::rng::Rng::new(
+            self.id
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((self.species as u64) << 32),
+        );
+        for i in (1..pool.len()).rev() {
+            let j = rng.pick_index(i + 1);
+            pool.swap(i, j);
+        }
+        let mut chosen: Vec<&'static AbilityDef> = pool.iter().take(slots).copied().collect();
+        // хотя бы один личный приём, если он вообще доступен
+        let has_own = chosen.iter().any(|d| d.species.is_some());
+        if !has_own {
+            if let Some(replacement) = own.last() {
+                if let Some(slot) = chosen.last_mut() {
+                    *slot = replacement;
+                } else {
+                    chosen.push(replacement);
+                }
+            }
+        }
+        chosen
     }
 
     pub fn knows(&self, id: &str) -> bool {
@@ -1021,13 +1116,74 @@ mod tests {
     #[test]
     fn levels_unlock_abilities_by_stage() {
         let mut p = pet_for(Element::Water);
-        p.level = 20;
+        p.level = 22;
         p.stage = 4;
         p.refresh_abilities();
-        assert!(p.knows("water_orb"));
-        assert!(p.knows("water_tide"));
-        assert!(p.knows("water_tsunami"));
+        // «рассвет сил» и 22-й уровень дают три слота
+        assert_eq!(p.abilities.len(), 3);
+        assert!(p.abilities.iter().all(|a| a.def().element == Element::Water));
         assert!(!p.knows("water_ice"), "ульта требует прайм-формы");
+        // на всех слотах приёмы не повторяются
+        let mut ids: Vec<&str> = p.abilities.iter().map(|a| a.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn prime_form_gets_three_abilities_with_one_own() {
+        for idx in [0usize, 5, 40, 77, (crate::data::SPECIES.len() - 1)] {
+            let mut p = Pet::new(1000 + idx as u64, idx, [5; 4], 0);
+            p.stage = 5;
+            p.level = 40;
+            p.refresh_abilities();
+            assert_eq!(p.abilities.len(), 3, "у вида {} не три приёма", idx);
+            let own = p
+                .abilities
+                .iter()
+                .filter(|a| a.def().species.is_some())
+                .count();
+            assert!(own >= 1, "у вида {} нет личного приёма в наборе", idx);
+        }
+    }
+
+    #[test]
+    fn own_ability_may_appear_in_any_slot_and_only_from_level() {
+        // в юном возрасте личных приёмов ещё нет — они вводятся по уровню
+        let mut young = Pet::new(7, 3, [3; 4], 0);
+        young.stage = 2;
+        young.level = 1;
+        young.refresh_abilities();
+        assert!(young.abilities.iter().all(|a| a.def().species.is_none()));
+
+        // к прайм-форме личный приём может стоять любым по счёту
+        let mut slots = [false; 3];
+        for id in 0..400u64 {
+            let mut p = Pet::new(id, 9, [4; 4], 0);
+            p.stage = 5;
+            p.level = 40;
+            p.refresh_abilities();
+            for (i, a) in p.abilities.iter().enumerate() {
+                if a.def().species.is_some() {
+                    slots[i] = true;
+                }
+            }
+        }
+        assert!(slots.iter().all(|v| *v), "личный приём должен попадать в любую позицию");
+    }
+
+    #[test]
+    fn kit_survives_level_ups_and_keeps_upgrades() {
+        let mut p = Pet::new(42, 12, [6; 4], 0);
+        p.stage = 5;
+        p.level = 40;
+        p.refresh_abilities();
+        p.abilities[0].level = 3;
+        let first = p.abilities[0].id;
+        p.level = 41;
+        p.refresh_abilities();
+        assert!(p.knows(first));
+        assert_eq!(p.abilities[0].level, 3, "прокачка приёма сохраняется");
     }
 
     #[test]
@@ -1063,7 +1219,10 @@ mod tests {
         p.level = 10;
         p.evolve();
         assert_eq!(p.stage, 3);
-        assert!(p.knows("metal_plate"));
+        // на подростке открывается второй слот, но какой именно приём
+        // попадёт в набор — решает личность питомца
+        assert_eq!(p.abilities.len(), 2);
+        assert!(p.abilities.iter().all(|a| a.def().element == Element::Metal));
     }
 
     #[test]

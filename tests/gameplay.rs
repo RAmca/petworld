@@ -490,7 +490,13 @@ fn legendary_pet_chooses_light_branch() {
     assert_eq!(pet.stage, 5);
     assert_eq!(pet.element(), Element::Love);
     assert_eq!(pet.base_element(), Element::Light);
-    assert!(pet.knows("love_pulse"), "приёмы новой стихии");
+    // после смены стихии набор пересобран из приёмов новой стихии
+    assert!(!pet.abilities.is_empty());
+    assert!(
+        pet.abilities.iter().all(|a| a.def().element == Element::Love
+            || a.def().species == Some(pet.species)),
+        "приёмы новой стихии"
+    );
     assert!(!pet.knows("light_ray"), "старые приёмы ушли");
     // сохранение сохраняет ветку
     let back = from_save(&to_save(&gs)).unwrap();

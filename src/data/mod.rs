@@ -1,6 +1,7 @@
 pub mod abilities;
 pub mod food;
 pub mod items;
+pub mod own;
 pub mod species;
 pub mod zones;
 
@@ -16,6 +17,7 @@ pub use items::{
     Potion, PotionEffect, Resource, Toy, ARTIFACTS, EXPEDITIONS, EXPEDITION_DURATIONS, GACHA_PRICE,
     TOYS,
 };
+pub use own::{all_own, find_own, own_abilities, own_ability};
 pub use species::{
     first_of_element, legendary, of_rarity, roll_species, species, species_by_element,
     species_index, Archetype, Rarity, Species, SPECIES,

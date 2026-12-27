@@ -19,7 +19,7 @@ use crate::pet::{AbilityInstance, Care, Pet, Role, Sex};
 use crate::rng::Rng;
 use crate::shop::Shop;
 
-pub const SAVE_VERSION: u32 = 4;
+pub const SAVE_VERSION: u32 = 5;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).
@@ -140,7 +140,7 @@ pub fn to_save(gs: &GameState) -> String {
 
     for pet in &gs.pets {
         out.push_str(&format!(
-            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "pet|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             pet.id,
             pet.species,
             clean(&pet.nickname),
@@ -193,6 +193,9 @@ pub fn to_save(gs: &GameState) -> String {
             pet.role.map(|r| r.key()).unwrap_or("-"),
             pet.juvenile_battles,
             pet.juvenile_expedition_secs,
+            pet.fav_dish,
+            pet.hate_item,
+            pet.kit_level,
         ));
         if !pet.abilities.is_empty() {
             let abil: Vec<String> = pet
@@ -546,6 +549,17 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                 pet.juvenile_battles = parts.get(33).and_then(|v| v.parse().ok()).unwrap_or(0);
                 pet.juvenile_expedition_secs =
                     parts.get(34).and_then(|v| v.parse().ok()).unwrap_or(0);
+                pet.fav_dish = parts
+                    .get(35)
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .map(|v| v % crate::data::DISHES.len().max(1) as u8)
+                    .unwrap_or(pet.fav_dish);
+                pet.hate_item = parts
+                    .get(36)
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .map(|v| v % crate::data::FOODS.len().max(1) as u8)
+                    .unwrap_or(pet.hate_item);
+                pet.kit_level = parts.get(37).and_then(|v| v.parse().ok()).unwrap_or(0);
                 pet.nickname = nickname.clone();
                 pet.abilities.clear();
                 gs.pets.push(pet);

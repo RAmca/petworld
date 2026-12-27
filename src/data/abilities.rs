@@ -46,6 +46,8 @@ pub struct AbilityDef {
     pub acc: f32,
     pub effects: &'static [Effect],
     pub desc: &'static str,
+    /// Личный приём вида: `None` — стихийный, `Some(idx)` — принадлежит виду.
+    pub species: Option<usize>,
 }
 
 // --- конструкторы эффектов, чтобы таблица ниже читалась как справочник ---
@@ -100,6 +102,7 @@ macro_rules! ability {
             acc: $acc,
             effects: &[$($eff),*],
             desc: $desc,
+            species: None,
         }
     };
 }
@@ -118,6 +121,7 @@ macro_rules! hate_ability {
             acc: $acc,
             effects: &[$($eff),*],
             desc: $desc,
+            species: None,
         }
     };
 }
@@ -1207,12 +1211,24 @@ pub static ABILITIES: &[AbilityDef] = &[
 
 /// Найти описание способности по id.
 pub fn ability(id: &str) -> Option<&'static AbilityDef> {
-    ABILITIES.iter().find(|a| a.id == id)
+    ABILITIES
+        .iter()
+        .find(|a| a.id == id)
+        .or_else(|| crate::data::own::find_own(id))
 }
 
 /// Индекс способности в таблице (используется для быстрых ссылок).
 pub fn ability_index(id: &str) -> Option<usize> {
-    ABILITIES.iter().position(|a| a.id == id)
+    ABILITIES
+        .iter()
+        .position(|a| a.id == id)
+        .or_else(|| {
+            let base = ABILITIES.len();
+            crate::data::own::all_own()
+                .iter()
+                .position(|a| a.id == id)
+                .map(|i| base + i)
+        })
 }
 
 /// Все обычные способности стихии.
