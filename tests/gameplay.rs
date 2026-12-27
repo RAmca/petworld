@@ -844,3 +844,86 @@ fn cooking_eats_food_and_gives_a_dish() {
     assert_eq!(count_foods(&gs), foods_before - 2, "рецепт съедает два продукта");
     assert_eq!(gs.player.inventory.dish_count(0), dishes_before + 1);
 }
+
+/// Новичок проходит первый поход одними клавишами: 1 → 2 → Enter → 1.
+#[test]
+fn newbie_sends_first_expedition_with_keys_only() {
+    let mut gs = GameState::new("Новичок");
+    let a = add_pet(&mut gs, Element::Fire, 10, 3);
+    gs.squads[0].members = vec![a];
+    let mut app = App::new(gs, "test.save".into());
+    app.autosave = false;
+    app.tui = true;
+    app.screen = Screen::Expeditions;
+
+    // шаг 1: маршрут «Луговые тропы» цифрой
+    app.handle("1");
+    assert_eq!(app.trip_step, petworld::ui::app::TripStep::Duration);
+    assert_eq!(app.trip_route, 0);
+
+    // шаг 2: длительность «средняя» цифрой
+    app.handle("2");
+    assert_eq!(app.trip_step, petworld::ui::app::TripStep::Pets);
+    assert_eq!(app.trip_dur, 1);
+
+    // шаг 3: отметить первого питомца и отправить
+    app.handle("1");
+    assert_eq!(app.trip_members.len(), 1);
+    app.handle("");
+    assert_eq!(app.gs.expeditions.len(), 1);
+    // форма сбросилась для следующего похода
+    assert_eq!(app.trip_step, petworld::ui::app::TripStep::Route);
+    assert!(app.trip_members.is_empty());
+}
+
+/// Нажатие `n` на экране походов открывает ввод, а не падает с ошибкой.
+#[test]
+fn pressing_n_opens_input_mode() {
+    let mut gs = fresh_game();
+    let a = add_pet(&mut gs, Element::Water, 8, 3);
+    gs.squads[0].members = vec![a];
+    let mut app = App::new(gs, "test.save".into());
+    app.autosave = false;
+    app.tui = true;
+    app.screen = Screen::Expeditions;
+
+    app.on_event_for_test(petworld::ui::tui::Event::Key(
+        petworld::ui::tui::Key::Char('n'),
+    ));
+    assert!(app.input_mode, "n должна открыть строку ввода");
+    assert!(app.input.starts_with('n'));
+}
+
+/// Esc откатывает шаги похода, а с первого шага уводит с экрана.
+#[test]
+fn escape_steps_back_through_trip_wizard() {
+    let mut gs = fresh_game();
+    add_pet(&mut gs, Element::Air, 9, 3);
+    let mut app = App::new(gs, "test.save".into());
+    app.autosave = false;
+    app.tui = true;
+    app.screen = Screen::Expeditions;
+
+    app.handle("2");
+    assert_eq!(app.trip_step, petworld::ui::app::TripStep::Duration);
+    app.back();
+    assert_eq!(app.trip_step, petworld::ui::app::TripStep::Route);
+    app.back();
+    assert_eq!(app.screen, Screen::World);
+}
+
+/// Стрелки ← → всегда листают подвкладки, даже на карте мира.
+#[test]
+fn arrows_switch_subtabs_everywhere() {
+    let gs = fresh_game();
+    let mut app = App::new(gs, "test.save".into());
+    app.autosave = false;
+    app.tui = true;
+    app.screen = Screen::World;
+    let zone_before = app.zone_cursor;
+    app.on_event_for_test(petworld::ui::tui::Event::Key(
+        petworld::ui::tui::Key::Right,
+    ));
+    assert_eq!(app.zone_cursor, zone_before, "карта не должна съезжать");
+    assert_eq!(app.screen, Screen::Zones, "вкладка должна смениться");
+}

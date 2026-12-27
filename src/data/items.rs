@@ -571,6 +571,20 @@ pub enum Tilt {
     Relics,
 }
 
+impl Tilt {
+    /// Что маршрут обещает принести чаще обычного.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tilt::Larder => "продукты",
+            Tilt::Springs => "воду и речные находки",
+            Tilt::Herbs => "травы и грибы",
+            Tilt::Ore => "руду и металл",
+            Tilt::Eggs => "яйца",
+            Tilt::Relics => "кристаллы, эссенцию и реликвии",
+        }
+    }
+}
+
 pub struct ExpeditionKind {
     pub id: &'static str,
     pub name: &'static str,

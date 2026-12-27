@@ -106,6 +106,20 @@ pub mod win_types {
         pub state: u32,
     }
 
+    /// MOUSE_EVENT_RECORD: позиция в знакоместах, состояние кнопок
+    /// и тип события (нажатие, колесо, движение).
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct MouseEventRecord {
+        pub x: i16,
+        pub y: i16,
+        pub buttons: u32,
+        pub control: u32,
+        pub flags: u32,
+    }
+
+    /// INPUT_RECORD — это EventType плюс выровненный union на 16 байт.
+    /// Клавиша и мышь занимают его целиком, поэтому поля совпадают.
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub struct InputRecord {
@@ -114,12 +128,29 @@ pub mod win_types {
         pub key: KeyEventRecord,
     }
 
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct InputRecordMouse {
+        pub event_type: u16,
+        pub _pad: u16,
+        pub mouse: MouseEventRecord,
+    }
+
+    pub const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    pub const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
     pub const KEY_EVENT: u16 = 0x0001;
+    pub const MOUSE_EVENT: u16 = 0x0002;
+    pub const MOUSE_WHEELED: u32 = 0x0004;
+    pub const MOUSE_MOVED: u32 = 0x0001;
 }
 
 #[cfg(windows)]
 mod win {
-    pub use super::win_types::{InputRecord, KEY_EVENT};
+    pub use super::win_types::{
+        InputRecord, InputRecordMouse, ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, KEY_EVENT,
+        MOUSE_EVENT, MOUSE_MOVED, MOUSE_WHEELED,
+    };
 
     /// Снимок консольного режима, который нужно вернуть на выходе.
     pub struct ConsoleMode {
@@ -230,23 +261,63 @@ mod win {
         ) -> i32;
     }
 
-    /// Прочитать одно событие консоли. Возвращает (VK, символ, повтор)
-    /// только для нажатий клавиш; всё остальное (мышь, изменение окна,
-    /// отпускание) пропускается вызывающей стороной.
-    pub fn read_key() -> Option<(u16, u16, u16)> {
-        for _ in 0..32 {
+    /// Левый верхний угол видимого окна в координатах буфера. Мышь
+    /// сообщает координаты буфера, а рисуем мы относительно окна, поэтому
+    /// клик надо сдвигать на эту величину — иначе попадания «съезжают».
+    pub fn window_origin() -> (i16, i16) {
+        let mut info = ConsoleScreenBufferInfo::default();
+        if unsafe { GetConsoleScreenBufferInfo(output_handle(), &mut info) } != 0 {
+            (info.window.left, info.window.top)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Одно событие консоли: клавиша, клик или колесо.
+    pub enum WinInput {
+        Key(u16, u16, u16),
+        Click(i16, i16),
+        Scroll(i32),
+    }
+
+    /// Прочитать одно событие. Мышь приходит отдельной записью консоли,
+    /// а не escape-последовательностью, поэтому разбираем её напрямую.
+    pub fn read_input() -> Option<WinInput> {
+        for _ in 0..64 {
             let mut rec = InputRecord::default();
             let mut read = 0u32;
             if unsafe { ReadConsoleInputW(input_handle(), &mut rec, 1, &mut read) } == 0 {
                 return None;
             }
-            if read == 0 || rec.event_type != KEY_EVENT {
+            if read == 0 {
                 continue;
             }
-            if rec.key.down == 0 {
-                continue;
+            match rec.event_type {
+                KEY_EVENT => {
+                    if rec.key.down == 0 {
+                        continue;
+                    }
+                    return Some(WinInput::Key(rec.key.vk, rec.key.ch, rec.key.repeat.max(1)));
+                }
+                MOUSE_EVENT => {
+                    let mouse =
+                        unsafe { (*(&rec as *const InputRecord as *const InputRecordMouse)).mouse };
+                    if mouse.flags == MOUSE_WHEELED {
+                        // в старшем слове buttons лежит прокрутка со знаком
+                        let delta = ((mouse.buttons >> 16) as i16) as i32;
+                        return Some(WinInput::Scroll(if delta > 0 { -1 } else { 1 }));
+                    }
+                    if mouse.flags == MOUSE_MOVED {
+                        continue;
+                    }
+                    // нажатие левой кнопки; отпускание приходит с нулевым битом
+                    if mouse.buttons & 0x0001 != 0 {
+                        return Some(WinInput::Click(mouse.x, mouse.y));
+                    }
+                    continue;
+                }
+                _ => continue,
             }
-            return Some((rec.key.vk, rec.key.ch, rec.key.repeat.max(1)));
         }
         None
     }
@@ -300,11 +371,23 @@ impl Terminal {
             };
             win::enable_vt();
             // raw-режим: без построчного ввода и эха, но с VT-последовательностями
+            // ENABLE_QUICK_EDIT_MODE заставляет клик мышью включать выделение
+            // и замораживать вывод — из-за него игра «залипала». Гасим его
+            // и включаем расширенные флаги, иначе система игнорирует этот бит.
+            //
+            // ENABLE_VIRTUAL_TERMINAL_INPUT намеренно НЕ включаем: клавиши
+            // разбираем из событий консоли сами, а с этим флагом те же нажатия
+            // приходят ещё и escape-последовательностями — выходят двойные
+            // нажатия и «случайные» действия.
             let in_mode = (saved.input
-                & !(win::ENABLE_LINE_INPUT | win::ENABLE_ECHO_INPUT | win::ENABLE_PROCESSED_INPUT))
-                | win::ENABLE_VIRTUAL_TERMINAL_INPUT
-                | win::ENABLE_MOUSE_INPUT
-                | win::ENABLE_WINDOW_INPUT;
+                & !(win::ENABLE_LINE_INPUT
+                    | win::ENABLE_ECHO_INPUT
+                    | win::ENABLE_PROCESSED_INPUT
+                    | win::ENABLE_QUICK_EDIT_MODE
+                    | win::ENABLE_VIRTUAL_TERMINAL_INPUT))
+                | win::ENABLE_WINDOW_INPUT
+                | win::ENABLE_EXTENDED_FLAGS
+                | if mouse { win::ENABLE_MOUSE_INPUT } else { 0 };
             let out_mode = saved.output | win::ENABLE_PROCESSED_OUTPUT
                 | win::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
             if !win::set_in(in_mode) || !win::set_out(out_mode) {
@@ -424,11 +507,26 @@ pub fn spawn_reader() -> Receiver<Vec<u8>> {
             // переводим их в обычные байты escape-последовательностей,
             // чтобы разборщик выше остался тем же.
             loop {
-                let Some((vk, ch, repeat)) = win::read_key() else {
+                let Some(input) = win::read_input() else {
                     continue;
                 };
-                let bytes = windows_key_bytes(vk, ch, repeat).into_bytes();
-                if tx.send(bytes).is_err() {
+                let bytes = match input {
+                    win::WinInput::Key(vk, ch, repeat) => windows_key_bytes(vk, ch, repeat),
+                    // тот же SGR-формат, что приходит из терминала на Unix,
+                    // поэтому общий разборщик менять не пришлось
+                    win::WinInput::Click(x, y) => {
+                        let (ox, oy) = win::window_origin();
+                        format!("\x1b[<0;{};{}M", x - ox + 1, y - oy + 1)
+                    }
+                    win::WinInput::Scroll(dir) => {
+                        if dir < 0 {
+                            "\x1b[<64;1;1M".to_string()
+                        } else {
+                            "\x1b[<65;1;1M".to_string()
+                        }
+                    }
+                };
+                if tx.send(bytes.into_bytes()).is_err() {
                     break;
                 }
             }
@@ -464,6 +562,16 @@ pub fn spawn_reader() -> Receiver<Vec<u8>> {
 #[cfg(windows)]
 fn windows_key_bytes(vk: u16, ch: u16, repeat: u16) -> String {
     let mut out = String::new();
+    // Esc, Tab, Enter и Backspace приходят и с ненулевым символом, поэтому
+    // проверяем VK первым: иначе Esc терялся как управляющий символ
+    // и выйти назад по Esc на Windows было невозможно.
+    match vk {
+        0x1B => return "\x1b".to_string(),
+        0x09 => return "\t".to_string(),
+        0x0D => return "\r".to_string(),
+        0x08 => return "\x7f".to_string(),
+        _ => {}
+    }
     // специальные клавиши приходят с нулевым символом — шлём escape-коды
     if ch == 0 {
         match vk {

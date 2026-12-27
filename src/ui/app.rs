@@ -85,7 +85,8 @@ impl Screen {
         match self {
             Screen::Pets | Screen::PetDetail(_) | Screen::Feed(_) => Tab::Roster,
             Screen::Squad => Tab::Squad,
-            Screen::World | Screen::Zones => Tab::Arena,
+            Screen::World => Tab::Map,
+            Screen::Zones => Tab::Arena,
             Screen::Expeditions => Tab::Trips,
             Screen::Battle => Tab::Arena,
             Screen::Home | Screen::Storage => Tab::Stock,
@@ -214,6 +215,26 @@ pub struct App {
     pub banner: Option<(String, u8)>,
     /// Выбранная земля на карте мира.
     pub zone_cursor: usize,
+    /// Высота терминала в последнем кадре (для пересчёта зон клика).
+    pub last_rows: usize,
+    /// Откуда открыли справку — туда и вернёмся по Esc.
+    pub help_from: Option<Screen>,
+    /// Курсор по списку питомцев (походы, склад).
+    pub pet_cursor: usize,
+    /// Шаг сборки похода: маршрут → длительность → состав.
+    pub trip_step: TripStep,
+    pub trip_route: usize,
+    pub trip_dur: usize,
+    pub trip_members: Vec<u64>,
+}
+
+/// Три шага сборки похода. Экран ведёт по ним по очереди, чтобы новичку
+/// не приходилось помнить синтаксис одной длинной команды.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripStep {
+    Route,
+    Duration,
+    Pets,
 }
 
 /// Кликабельная область кадра.
@@ -248,6 +269,13 @@ impl App {
             last_hotspots: Vec::new(),
             banner: None,
             zone_cursor: 0,
+            last_rows: 24,
+            help_from: None,
+            pet_cursor: 0,
+            trip_step: TripStep::Route,
+            trip_route: 0,
+            trip_dur: 1,
+            trip_members: Vec::new(),
         }
     }
 
@@ -309,6 +337,13 @@ impl App {
             out.push(tabs);
         }
         out.extend(self.event_banner(width));
+        // строка-компас: на любом экране видно, что делать дальше
+        if !matches!(self.screen, Screen::Main | Screen::Battle | Screen::Help) {
+            out.push(truncate_visible(
+                &format!("{} {}", c("◇ Сейчас:", GOLD), self.gs.next_goal_hint()),
+                width,
+            ));
+        }
         out.extend(self.body(width));
         if let Some((msg, is_err)) = &self.message {
             out.push(String::new());
@@ -404,7 +439,9 @@ impl App {
                 "d блюдо · z зум · Esc назад",
             ],
             Screen::Squad => vec!["цифры — вкл/выкл · a отряд · c имя · ← → подвкладки · Esc назад"],
-            Screen::World => vec!["← → выбрать землю · Enter — арена региона · Esc назад"],
+            Screen::World => vec![
+                "↑ ↓ выбрать землю · Enter — арена региона · ← → подвкладки · Esc назад",
+            ],
             Screen::Zones => vec!["1-9 — бой (босс выходит сам) · ← → подвкладки · Esc назад"],
             Screen::Battle => {
                 if self
@@ -419,15 +456,23 @@ impl App {
                     vec!["1-4 приём · s смена · i зелье · f бежать"]
                 }
             }
-            Screen::Expeditions => vec![
-                "n МАРШРУТ ДЛИТ ПИТОМЦЫ — отправить (n 1 2 1 3) · цифры — забрать · c N отменить",
-                "← → подвкладки · Esc назад",
-            ],
+            Screen::Expeditions => match self.trip_step {
+                TripStep::Route => vec![
+                    "1-6 или ↑ ↓ — маршрут · Enter — дальше · Esc назад",
+                    "Вернувшиеся: k1 забрать · x1 отменить",
+                ],
+                TripStep::Duration => vec![
+                    "1-3 или ↑ ↓ — длительность · Enter — дальше · Esc назад",
+                ],
+                TripStep::Pets => vec![
+                    "↑ ↓ выбрать · Пробел или цифра — отметить · Enter — отправить · Esc назад",
+                ],
+            },
             Screen::Home => vec![
                 "1 склад · 2 кухня · 3 инкубатор · ← → подвкладки · Esc назад",
             ],
-            Screen::Storage => vec!["c N — приготовить блюдо · ← → подвкладки · Esc назад"],
-            Screen::Kitchen => vec!["c N — приготовить · цифры — скормить блюдо питомцу · Esc назад"],
+            Screen::Storage => vec!["← → подвкладки · Esc назад · 9 — помощь"],
+            Screen::Kitchen => vec!["c N или клик по блюду — приготовить · Esc назад"],
             Screen::Incubator => vec!["1-9 вылупить · u ускорить · ← → подвкладки · Esc назад"],
             Screen::Shop => vec!["1-9 купить · h часовые · d дневные · s продажа · Esc назад"],
             Screen::Deals => vec!["1 рынок · 2 алтарь · ← → подвкладки · Esc назад"],
@@ -723,7 +768,6 @@ impl App {
         }
         let busy = gs.pets_on_expedition();
         for (i, pet) in gs.pets.iter().enumerate() {
-            let mark = if busy.contains(&pet.id) { "⛺" } else { " " };
             let index = c(format!("[{}]", i + 1), DARKGRAY);
             let details = format!(
                 "ур.{:<2} {} {}",
@@ -732,9 +776,8 @@ impl App {
                 pad_right(&c(stage_name(pet.stage), GRAY), 16)
             );
             out.push(format!(
-                "{} {} {} {}",
+                "{} {} {}",
                 index,
-                mark,
                 pad_right(&c(pet.display_name(), pet.element().color()), 22),
                 details
             ));
@@ -760,7 +803,7 @@ impl App {
             marks.push(dim(format!("сила {}", pet.power())));
             out.push(format!("     {}", marks.join(" · ")));
             if i + 1 < gs.pets.len() {
-                out.push(dim("     ·"));
+                out.push(String::new());
             }
         }
         out.push(String::new());
@@ -1070,7 +1113,7 @@ impl App {
             .map(|(i, d)| {
                 format!(
                     "{} {}×{}",
-                    c(format!("d{}", i + 1), DARKGRAY),
+                    c(format!("[d{}]", i + 1), DARKGRAY),
                     d.name,
                     self.gs.player.inventory.dish_count(i)
                 )
@@ -1177,9 +1220,6 @@ impl App {
         let cursor = self.zone_cursor.min(REGIONS.len().saturating_sub(1));
         let mut out = Vec::new();
         out.push(section("Карта земель", width));
-        out.push(dim(
-            "← → выбрать землю · Enter — арена · Esc — назад",
-        ));
         out.push(String::new());
         let region = &REGIONS[cursor];
         let unlocked = gs.squad_avg_level() >= region.level() as f32;
@@ -1614,83 +1654,186 @@ impl App {
         let gs = &self.gs;
         let now = now_secs();
         let mut out = Vec::new();
-        out.push(section("Походы", width));
-        if gs.expeditions.is_empty() {
-            out.push(dim("Сейчас никто не в походе."));
-        }
-        for (i, exp) in gs.expeditions.iter().enumerate() {
-            let kind = exp.kind();
-            let names: Vec<String> = exp
-                .members
-                .iter()
-                .filter_map(|id| gs.pet(*id))
-                .map(|p| p.display_name().to_string())
-                .collect();
-            out.push(format!(
-                "{} {} {} {}",
-                c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(&c(kind.name, kind.element.color()), 20),
-                bar(exp.progress(now), 1.0, 12, CYAN),
-                if exp.is_done(now) {
-                    c("готово — забирайте", GREEN)
+
+        // ---------- активные походы ----------
+        if !gs.expeditions.is_empty() {
+            out.push(section("В пути", width));
+            for (i, exp) in gs.expeditions.iter().enumerate() {
+                let kind = exp.kind();
+                let names: Vec<String> = exp
+                    .members
+                    .iter()
+                    .filter_map(|id| gs.pet(*id))
+                    .map(|p| p.display_name().to_string())
+                    .collect();
+                // [k1] — забрать добычу, [x1] — отменить: не путаются с выбором
+                let label = if exp.is_done(now) {
+                    c(format!("[k{}]", i + 1), GREEN)
                 } else {
-                    format!("осталось {}", fmt_len(exp.time_left(now)))
-                }
-            ));
-            out.push(format!(
-                "     {} {}  {}",
-                dim("состав:"),
-                names.join(", "),
-                dim(format!("длительность {}", fmt_len(exp.total_duration())))
-            ));
+                    c(format!("[x{}]", i + 1), DARKGRAY)
+                };
+                out.push(format!(
+                    "{} {} {} {}",
+                    label,
+                    pad_right(&c(kind.name, kind.element.color()), 20),
+                    bar(exp.progress(now), 1.0, 12, CYAN),
+                    if exp.is_done(now) {
+                        c("готово — забирайте", GREEN)
+                    } else {
+                        format!("осталось {}", fmt_len(exp.time_left(now)))
+                    }
+                ));
+                out.push(format!(
+                    "     {} {}  {}",
+                    dim("состав:"),
+                    names.join(", "),
+                    dim(format!("в пути {}", fmt_len(exp.total_duration())))
+                ));
+            }
+            out.push(String::new());
         }
 
-        out.push(String::new());
-        out.push(section("Куда идти", width));
-        out.push(dim(
-            "Отряд всегда приносит всего понемногу: продукты, воду, травы и руду. Маршрут лишь смещает добычу.",
+        // ---------- шаг сборки ----------
+        let step_no = match self.trip_step {
+            TripStep::Route => 1,
+            TripStep::Duration => 2,
+            TripStep::Pets => 3,
+        };
+        out.push(section(
+            &format!("Новый поход · шаг {step_no} из 3"),
+            width,
         ));
-        for (i, kind) in EXPEDITIONS.iter().enumerate() {
-            out.push(format!(
-                "{} {} {}",
-                c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(&c(kind.name, kind.element.color()), 22),
-                dim(kind.desc)
-            ));
-        }
-        out.push(String::new());
-        out.push(section("Сколько идти", width));
-        for (i, (_, _, label)) in EXPEDITION_DURATIONS.iter().enumerate() {
-            out.push(format!(
-                "{} {} {}",
-                c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(label, 10),
-                dim(format!("награда ×{:.1}", EXPEDITION_DURATIONS[i].1))
-            ));
-        }
-        out.push(String::new());
-        out.push(section("Кого отправить", width));
-        let busy = gs.pets_on_expedition();
-        for (i, pet) in gs.pets.iter().enumerate() {
-            let ready = !busy.contains(&pet.id) && pet.can_expedition().is_ok();
-            out.push(format!(
-                "{} {} {}",
-                c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(&c(pet.display_name(), pet.element().color()), 22),
-                if ready {
-                    dim(format!("ур.{} · {}", pet.level, pet.element().symbol()))
-                } else if busy.contains(&pet.id) {
-                    c("уже в походе", CYAN)
+        // в «крошках» видно не только шаг, но и то, что уже выбрано;
+        // метка [s1] кликабельна — можно вернуться на пройденный шаг
+        let route_name = EXPEDITIONS
+            .get(self.trip_route)
+            .map(|k| k.name)
+            .unwrap_or("маршрут");
+        let dur_name = EXPEDITION_DURATIONS
+            .get(self.trip_dur)
+            .map(|(_, _, label)| *label)
+            .unwrap_or("время");
+        let pets_name = format!("питомцев {}", self.trip_members.len());
+        let steps = [
+            route_name.to_string(),
+            dur_name.to_string(),
+            pets_name,
+        ];
+        let crumb: Vec<String> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if i + 1 == step_no {
+                    c(format!("▓ [s{}] {} ▓", i + 1, label), GOLD)
+                } else if i + 1 < step_no {
+                    c(format!("· [s{}] {} ·", i + 1, label), GRAY)
                 } else {
-                    c(pet.can_expedition().unwrap_err(), RED)
+                    dim(format!("· {} ·", label))
                 }
-            ));
+            })
+            .collect();
+        let line = crumb.join("  ");
+        out.push(truncate_visible(&line, width));
+
+        match self.trip_step {
+            TripStep::Route => {
+                out.push(String::new());
+                for (i, kind) in EXPEDITIONS.iter().enumerate() {
+                    let mark = if i == self.trip_route {
+                        c("▸", GOLD)
+                    } else {
+                        c(" ", GRAY)
+                    };
+                    out.push(format!(
+                        "{} {} {}  {}",
+                        mark,
+                        c(format!("[r{}]", i + 1), DARKGRAY),
+                        pad_right(&c(kind.name, kind.element.color()), 20),
+                        dim(format!("чаще: {}", kind.tilt.hint()))
+                    ));
+                }
+                out.push(dim(
+                    "Отряд всегда приносит всего понемногу — маршрут лишь смещает добычу.",
+                ));
+            }
+            TripStep::Duration => {
+                out.push(String::new());
+                for (i, (_, mult, label)) in EXPEDITION_DURATIONS.iter().enumerate() {
+                    let mult = *mult;
+                    let mark = if i == self.trip_dur {
+                        c("▸", GOLD)
+                    } else {
+                        c(" ", GRAY)
+                    };
+                    out.push(format!(
+                        "{} {} {}  {}",
+                        mark,
+                        c(format!("[d{}]", i + 1), DARKGRAY),
+                        pad_right(label, 10),
+                        dim(format!("награда ×{:.1}", mult))
+                    ));
+                }
+            }
+            TripStep::Pets => {
+                out.push(String::new());
+                let busy = gs.pets_on_expedition();
+                for (i, pet) in gs.pets.iter().enumerate() {
+                    let picked = self.trip_members.contains(&pet.id);
+                    let ready = !busy.contains(&pet.id) && pet.can_expedition().is_ok();
+                    let here = i == self.pet_cursor;
+                    let mark = if picked {
+                        c("✔", GREEN)
+                    } else if here {
+                        c("▸", GOLD)
+                    } else {
+                        c(" ", GRAY)
+                    };
+                    let note = if ready {
+                        dim(format!(
+                            "{} ур.{} · {}",
+                            pet.element().name(),
+                            pet.level,
+                            if picked { "в составе" } else { "готов" }
+                        ))
+                    } else if busy.contains(&pet.id) {
+                        c("уже в походе", CYAN)
+                    } else {
+                        c(pet.can_expedition().unwrap_err(), RED)
+                    };
+                    out.push(format!(
+                        "{} {} {}  {}",
+                        mark,
+                        c(format!("[p{}]", i + 1), DARKGRAY),
+                        pad_right(&c(pet.display_name(), pet.element().color()), 20),
+                        note
+                    ));
+                }
+                out.push(String::new());
+                let route = &EXPEDITIONS[self.trip_route];
+                let (_, mult, label) = EXPEDITION_DURATIONS[self.trip_dur];
+                out.push(format!(
+                    "{} {} · {} · награда ×{:.1} · питомцев {}",
+                    c("Итог:", GRAY),
+                    c(route.name, route.element.color()),
+                    label,
+                    mult,
+                    self.trip_members.len()
+                ));
+                out.push(c(
+                    if self.trip_members.is_empty() {
+                        "Отметьте хотя бы одного питомца и нажмите Enter."
+                    } else {
+                        "Enter — отправить отряд в путь."
+                    },
+                    if self.trip_members.is_empty() {
+                        YELLOW
+                    } else {
+                        GREEN
+                    },
+                ));
+            }
         }
-        out.push(String::new());
-        out.push(c(
-            "Отправка: n МАРШРУТ ДЛИТЕЛЬНОСТЬ ПИТОМЦЫ, например: n 1 2 1 3",
-            GRAY,
-        ));
+
         out
     }
 
@@ -2048,25 +2191,11 @@ impl App {
         }
 
         out.push(String::new());
-        out.push(section("Кухня", width));
-        for (i, d) in DISHES.iter().enumerate() {
-            let need: Vec<String> = d.requires.iter().map(|c| c.name().to_string()).collect();
-            out.push(format!(
-                "{} {} {}",
-                c(format!("[c{}]", i + 1), DARKGRAY),
-                pad_right(d.name, 20),
-                dim(format!(
-                    "{} → +{:.0} сыт, +{:.0} радости, +{:.0} здор., +{:.0} связи",
-                    need.join(" + "),
-                    d.satiety,
-                    d.joy,
-                    d.health,
-                    d.bond
-                ))
-            ));
-        }
-
+        out.push(dim(
+            "Готовить блюда — на вкладке «Кухня» (← → или клик по названию).",
+        ));
         out.push(String::new());
+
         out.push(section("Игрушки", width));
         if gs.player.inventory.toys.is_empty() {
             out.push(dim("Пока нет ни одной игрушки."));
@@ -2093,45 +2222,71 @@ impl App {
 
     fn view_help(&self, width: usize) -> Vec<String> {
         let mut out = Vec::new();
-        out.push(section("Как играть", width));
+        out.push(section("Как играть — коротко", width));
+        out.push(String::new());
+        out.push(c("Первые 15 минут", GOLD));
         for line in [
-            "Цель: собрать коллекцию из ста видов, вырастить легендарных питомцев",
-            "и пройти тридцать локаций.",
+            "1. Вылупите первое яйцо: Хозяйство (6) → Инкубатор.",
+            "2. Соберите отряд: Питомцы (1) → Отряд, отметьте 1-3 питомцев.",
+            "3. Покормите: карточка питомца → f (кормить) и w (поить).",
+            "4. Идите на арену: Мир (3) → ↑↓ выберите землю → Enter.",
+            "5. Отправьте поход: Мир (3) → Походы, выберите маршрут, время,",
+            "   питомцев и нажмите Enter. Поход приносит продукты на кухню.",
             "",
-            "1. Яйца — большая редкость. Градации: обычное, редкое, древнее,",
-            "   звёздное. Внутри может оказаться любой вид: шанс зависит от его",
-            "   собственной редкости и градации яйца. В инкубаторе всего три места.",
-            "2. Уход. Сытость, жажда, настроение, чистота, бодрость, здоровье падают",
-            "   по реальному времени. Долгое запущение (3-4 дня) делает питомца злым.",
-            "3. Отряд. До трёх питомцев, до пяти отрядов. Пол питомца нужен для алтаря.",
-            "4. Бои. Мобы и боссы дают опыт, монеты, ресурсы и ядра роста. Босс",
-            "   не выбирается — он сам выходит из тени во время обычного боя.",
-            "5. Походы. Еда, вода, травы, руда, кристаллы, зелья, яйца и реликвии.",
-            "6. Эволюции. Пять стадий: яйцо → младенец → подросток → в рассвете сил",
-            "   → прайм-форма. Нужны возраст, боевой или исследовательский опыт,",
-            "   уровень и ядра роста. Точные условия видны на карточке питомца.",
-            "7. Ненависть. Если питомец голоден, грязен и с ним не играют, через",
-            "   3-4 реальных дня он случайно уходит в злую ветку: сильнее обычного,",
-            "   но своевольный — может применить не тот приём или пропустить ход.",
-            "8. События. Двадцать явлений усиливают стихии: урон, опыт, энергию,",
-            "   добычу походов и шанс выпасть из яйца.",
-            "9. Алтарь. Скрещивание разнополых взрослых питомцев даёт яйцо, но есть",
-            "   шанс пустого, у пары не больше двух детей, перерыв 24 часа, а родители",
-            "   и братья/сёстры не скрещиваются. Дети наследуют силу (наследие).",
-            "10. Ритуал стихии в алтаре вызывает нужное событие на 25 минут.",
-            "11. Магазин. Часовые и дневные товары, скупка ресурсов по меняющимся ценам.",
-            "12. Реликвии. Редкие находки, надеваются по одной на питомца.",
-            "",
-            "Управление: цифры — выбор, буквы — действия, Enter — выполнить.",
-            "Мышь: кликайте метки в скобках [1], [f], [h]. Колесо листает экраны.",
-            "Профили (3 сохранения) и проверка обновлений — в стартовом меню.",
-            "Игра сохраняется автоматически после каждой команды.",
         ] {
             out.push(if line.is_empty() {
                 String::new()
             } else {
                 truncate_visible(line, width)
             });
+        }
+
+        out.push(c("Четыре раздела", GOLD));
+        for line in [
+            "• Питомцы — список и отряд. В карточке: кормление, игры, мытьё,",
+            "  сон, тренировка, игрушки, приёмы, реликвии, эволюция.",
+            "• Мир — карта земель, арена (бои) и походы за добычей.",
+            "• Хозяйство — склад, кухня (готовка блюд) и инкубатор.",
+            "• Дела — рынок (часовые и дневные товары) и алтарь (дети, ритуал).",
+            "",
+        ] {
+            out.push(if line.is_empty() {
+                String::new()
+            } else {
+                truncate_visible(line, width)
+            });
+        }
+
+        out.push(c("Как всё устроено", GOLD));
+        for line in [
+            "Стадии: яйцо → младенец → подросток → в рассвете сил → прайм-форма.",
+            "Эволюция требует возраст, победы или походы, уровень и ядра роста —",
+            "точные условия написаны на карточке питомца.",
+            "Стихии (20 штук) бьют одни сильнее, другие слабее. События мира",
+            "усиливают стихию: больше урона, опыта и добычи.",
+            "Запущенный питомец (3-4 дня без ухода) может уйти в злую ветку:",
+            "он сильнее, но своевольничает. Любимая еда растит привязанность,",
+            "нелюбимая — ненависть.",
+            "Яйца — большая редкость: их приносят боссы, дальние походы,",
+            "алтарь и рынок. Внутри может оказаться любой из ста видов.",
+            "",
+        ] {
+            out.push(if line.is_empty() {
+                String::new()
+            } else {
+                truncate_visible(line, width)
+            });
+        }
+
+        out.push(c("Управление", GOLD));
+        for line in [
+            "Цифры — выбор из списка. Буквы — действия. Enter — подтвердить.",
+            "Esc — назад на любом экране. ← → листают подвкладки.",
+            "↑ ↓ выбирают в списке. Пробел отмечает.",
+            "Мышь: кликайте метки [1], [f], [c2], названия подвкладок и земель.",
+            "Игра сохраняется сама после каждого действия. q с главного — выход.",
+        ] {
+            out.push(truncate_visible(line, width));
         }
         out
     }
@@ -2145,6 +2300,13 @@ impl App {
         }
         self.message = None;
         if tokens.is_empty() {
+            // Enter без ввода подтверждает выбор на экранах, где он есть
+            match self.screen.clone() {
+                Screen::Expeditions => self.trip_confirm(),
+                Screen::World => self.handle_world("", &[]),
+                Screen::Zones => self.handle_zones("", &[]),
+                _ => {}
+            }
             return;
         }
         let cmd = tokens[0].as_str();
@@ -2152,13 +2314,24 @@ impl App {
             self.running = false;
             return;
         }
-        if cmd == "?" {
-            self.screen = Screen::Help;
+        // «9» — помощь только на главном: на других экранах это номер в списке
+        if cmd == "?" || cmd == "help" || (cmd == "9" && self.screen == Screen::Main) {
+            if self.screen != Screen::Help {
+                self.help_from = Some(self.screen.clone());
+                self.screen = Screen::Help;
+            }
             return;
         }
         if cmd == "b" || cmd == "back" {
             self.back();
             return;
+        }
+        // t1..t9 — переход на подвкладку (клик по метке в строке разделов)
+        if let Some(rest) = cmd.strip_prefix('t') {
+            if let Ok(n) = rest.parse::<usize>() {
+                self.goto_tab(n);
+                return;
+            }
         }
         match self.screen.clone() {
             Screen::Main => self.handle_main(cmd, &tokens),
@@ -2178,9 +2351,7 @@ impl App {
             Screen::Altar => self.handle_altar(cmd, &tokens),
             Screen::Branch(id) => self.handle_branch(id, cmd, &tokens),
             Screen::Battle => {}
-            Screen::Help => {
-                self.screen = Screen::Main;
-            }
+            Screen::Help => self.back(),
         }
     }
 
@@ -2191,6 +2362,21 @@ impl App {
             self.input.clear();
             self.input_mode = false;
             return;
+        }
+        // внутри сборки похода Esc откатывает на шаг назад, а не выкидывает из экрана
+        if matches!(self.screen, Screen::Expeditions) {
+            match self.trip_step {
+                TripStep::Pets => {
+                    self.trip_members.clear();
+                    self.trip_step = TripStep::Duration;
+                    return;
+                }
+                TripStep::Duration => {
+                    self.trip_step = TripStep::Route;
+                    return;
+                }
+                TripStep::Route => {}
+            }
         }
         self.screen = match self.screen.clone() {
             Screen::Main => return,
@@ -2207,7 +2393,8 @@ impl App {
             Screen::Expeditions => Screen::World,
             Screen::Storage | Screen::Kitchen | Screen::Incubator => Screen::Home,
             Screen::Shop | Screen::Altar => Screen::Home,
-            Screen::World | Screen::Home | Screen::Deals | Screen::Help => Screen::Main,
+            Screen::Help => self.help_from.clone().unwrap_or(Screen::Main),
+            Screen::World | Screen::Home | Screen::Deals => Screen::Main,
         };
         self.message = None;
     }
@@ -2227,6 +2414,19 @@ impl App {
         let len = tabs.len() as i32;
         let next = (pos as i32 + dir).rem_euclid(len) as usize;
         self.screen = Screen::go(tabs[next]);
+    }
+
+    /// Перейти на N-ю подвкладку текущего раздела.
+    fn goto_tab(&mut self, n: usize) {
+        let section = self.screen.section();
+        if section == Section::None {
+            return;
+        }
+        let tabs = Screen::tabs(section);
+        if n == 0 || n > tabs.len() {
+            return;
+        }
+        self.screen = Screen::go(tabs[n - 1]);
     }
 
     fn handle_main(&mut self, cmd: &str, _tokens: &[String]) {
@@ -2271,7 +2471,8 @@ impl App {
             return;
         }
         match cmd {
-            "b" | "z" => self.screen = Screen::Pets,
+            "b" => self.screen = Screen::Pets,
+            "z" => self.zoom = !self.zoom,
             "f" => {
                 self.screen = Screen::Feed(pet_id);
                 self.message = None;
@@ -2284,6 +2485,13 @@ impl App {
                 if n == 0 {
                     self.err("Использование: d НОМЕР_БЛЮДА".to_string());
                 } else {
+                    let r = self.gs.feed_dish(pet_id, n - 1);
+                    self.report(r);
+                }
+            }
+            _ if cmd.len() > 1 && cmd.starts_with('d') && cmd[1..].chars().all(|c| c.is_ascii_digit()) => {
+                let n: usize = cmd[1..].parse().unwrap_or(0);
+                if n > 0 {
                     let r = self.gs.feed_dish(pet_id, n - 1);
                     self.report(r);
                 }
@@ -2456,7 +2664,7 @@ impl App {
         }
     }
 
-    /// Карта: выбор земли стрелками и переход на арену.
+    /// Карта: ↑/↓ выбирают землю, Enter или `w` ведут на арену.
     fn handle_world(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
             "" | "w" => {
@@ -2481,6 +2689,11 @@ impl App {
 
     fn handle_zones(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
+            "" => {
+                // Enter — бой с обычными мобами выбранной земли
+                let z = self.zone_cursor.min(ZONES.len().saturating_sub(1));
+                self.start_battle(z, BattleKind::Mobs);
+            }
             "b" => self.screen = Screen::World,
             "w" => self.screen = Screen::World,
             _ => {
@@ -2508,50 +2721,22 @@ impl App {
 
     /// Кухня: готовка и кормление готовыми блюдами.
     fn handle_kitchen(&mut self, cmd: &str, tokens: &[String]) {
-        match cmd {
-            "c" => {
-                let n = tokens
-                    .get(1)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if n == 0 {
-                    self.err("Использование: c НОМЕР_РЕЦЕПТА".to_string());
-                } else {
-                    let r = self.gs.cook(n - 1);
-                    self.report(r);
-                }
+        // клик по [c3] и «c3» без пробела
+        if let Some(rest) = cmd.strip_prefix('c') {
+            if let Ok(n) = rest.parse::<usize>() {
+                self.cook(n);
+                return;
             }
-            _ => {
-                // цифра без аргумента — скормить блюдо первому питомцу отряда
-                if let Ok(n) = cmd.parse::<usize>() {
-                    let Some(pet) = self.gs.squad_pets().first().map(|p| p.id) else {
-                        self.err("Нет питомца в отряде.".to_string());
-                        return;
-                    };
-                    if n == 0 || n > DISHES.len() {
-                        self.err("Нет такого блюда.".to_string());
-                        return;
-                    }
-                    if self.gs.player.inventory.dish_count(n - 1) == 0 {
-                        self.err("Такого блюда нет в запасе — сначала приготовьте.".to_string());
-                        return;
-                    }
-                    let name = self
-                        .gs
-                        .pet(pet)
-                        .map(|p| p.display_name().to_string())
-                        .unwrap_or_default();
-                    let r = self.gs.feed_dish(pet, n - 1);
-                    if r.is_ok() {
-                        self.gs.log(format!("{} съел(а) блюдо с кухни.", name));
-                    }
-                    self.report(r);
-                }
-            }
+        }
+        if cmd == "c" {
+            let n = tokens
+                .get(1)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            self.cook(n);
         }
     }
 
-    /// Дела: выбор между рынком и алтарём.
     fn handle_deals(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
             "1" | "s" => {
@@ -2678,10 +2863,16 @@ impl App {
         }
     }
 
+    /// Поход: три шага по очереди. На каждом шаге можно кликать мышью,
+    /// жать цифру или писать команду целиком (`n 1 2 1 3`).
     fn handle_expeditions(&mut self, cmd: &str, tokens: &[String]) {
         match cmd {
-            "b" => self.screen = Screen::World,
+            "" => {
+                // Enter без ввода: подтвердить текущий шаг
+                self.trip_confirm();
+            }
             "n" => {
+                // быстрый путь для тех, кто уже знает синтаксис
                 if tokens.len() < 4 {
                     self.err("Использование: n МАРШРУТ ДЛИТ ПИТОМЦЫ (например: n 1 2 1 3)".to_string());
                     return;
@@ -2710,9 +2901,32 @@ impl App {
                     self.err("Не указан ни один питомец.".to_string());
                     return;
                 }
-                {
-                    let r = self.gs.start_expedition(kind, dur, members, now_secs());
-                    self.report(r)
+                self.trip_send(kind, dur, members);
+            }
+            // k1 — забрать добычу, x1 — отменить поход
+            "k" | "x" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.trip_claim_or_cancel(cmd, n);
+            }
+            // sN — вернуться на уже пройденный шаг сборки
+            "s1" | "s2" | "s3" => {
+                if let Ok(n) = cmd[1..].parse::<usize>() {
+                    self.trip_goto_step(n);
+                }
+            }
+            // «r 2», «d 1», «p 3» — то же самое, но с пробелом
+            "r" | "d" | "p" => {
+                let n = tokens
+                    .get(1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                match cmd {
+                    "r" => self.trip_pick_route(n),
+                    "d" => self.trip_pick_duration(n),
+                    _ => self.trip_toggle_pet(n),
                 }
             }
             "c" => {
@@ -2722,29 +2936,166 @@ impl App {
                     .unwrap_or(0);
                 if let Some(exp) = self.gs.expeditions.get(n.saturating_sub(1)) {
                     let id = exp.id;
-                    {
-                        let r = self.gs.cancel_expedition(id);
-                        self.report(r)
-                    };
+                    let r = self.gs.cancel_expedition(id);
+                    self.report(r);
                 } else {
                     self.err("Нет такого похода.".to_string());
                 }
             }
             _ => {
-                if let Ok(n) = cmd.parse::<usize>() {
-                    if let Some(exp) = self.gs.expeditions.get(n.saturating_sub(1)) {
-                        let id = exp.id;
-                        {
-                            let r = self.gs.claim_expedition(id, now_secs());
-                            self.report(r)
-                        }
-                    } else {
-                        self.err("Нет такого похода.".to_string());
+                // rN — маршрут, dN — длительность, pN — питомец в составе
+                if let Some(rest) = cmd.strip_prefix('r') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.trip_pick_route(n);
+                        return;
                     }
-                } else {
-                    self.err("n МАРШРУТ ДЛИТ ПИТОМЦЫ · 1-9 забрать · c N отменить".to_string());
+                }
+                if let Some(rest) = cmd.strip_prefix('d') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.trip_pick_duration(n);
+                        return;
+                    }
+                }
+                if let Some(rest) = cmd.strip_prefix('p') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.trip_toggle_pet(n);
+                        return;
+                    }
+                }
+                if let Some(rest) = cmd.strip_prefix('k') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.trip_claim_or_cancel("k", n);
+                        return;
+                    }
+                }
+                if let Some(rest) = cmd.strip_prefix('x') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.trip_claim_or_cancel("x", n);
+                        return;
+                    }
+                }
+                // цифра выбирает на текущем шаге, а если поход готов — забирает его
+                if let Ok(n) = cmd.parse::<usize>() {
+                    match self.trip_step {
+                        TripStep::Route => self.trip_pick_route(n),
+                        TripStep::Duration => self.trip_pick_duration(n),
+                        TripStep::Pets => self.trip_toggle_pet(n),
+                    }
                 }
             }
+        }
+    }
+
+    /// Забрать добычу (`k`) или отменить поход (`x`) по номеру из списка.
+    fn trip_claim_or_cancel(&mut self, what: &str, n: usize) {
+        let Some(exp) = self.gs.expeditions.get(n.saturating_sub(1)) else {
+            self.err("Нет такого похода.".to_string());
+            return;
+        };
+        let id = exp.id;
+        let r = if what == "k" {
+            self.gs.claim_expedition(id, now_secs())
+        } else {
+            self.gs.cancel_expedition(id)
+        };
+        self.report(r);
+    }
+
+    /// Вернуться на пройденный шаг сборки (клик по «крошке»).
+    fn trip_goto_step(&mut self, n: usize) {
+        let current = match self.trip_step {
+            TripStep::Route => 1,
+            TripStep::Duration => 2,
+            TripStep::Pets => 3,
+        };
+        if n == 0 || n >= current {
+            return;
+        }
+        self.trip_step = match n {
+            1 => TripStep::Route,
+            2 => TripStep::Duration,
+            _ => TripStep::Pets,
+        };
+        if n == 1 {
+            self.trip_members.clear();
+        }
+    }
+
+    fn trip_pick_route(&mut self, n: usize) {
+        if n == 0 || n > EXPEDITIONS.len() {
+            self.err("Нет такого маршрута.".to_string());
+            return;
+        }
+        self.trip_route = n - 1;
+        self.trip_step = TripStep::Duration;
+    }
+
+    fn trip_pick_duration(&mut self, n: usize) {
+        if n == 0 || n > EXPEDITION_DURATIONS.len() {
+            self.err("Нет такой длительности.".to_string());
+            return;
+        }
+        self.trip_dur = n - 1;
+        self.trip_step = TripStep::Pets;
+    }
+
+    /// Пробел на шаге состава: отметить питомца под стрелкой ↑/↓.
+    fn trip_toggle_cursor(&mut self) {
+        if self.trip_step != TripStep::Pets {
+            return;
+        }
+        let n = self.pet_cursor + 1;
+        self.trip_toggle_pet(n);
+    }
+
+    fn trip_toggle_pet(&mut self, n: usize) {
+        let Some(pet) = self.gs.pets.get(n.saturating_sub(1)) else {
+            self.err("Нет такого питомца.".to_string());
+            return;
+        };
+        let id = pet.id;
+        if let Some(pos) = self.trip_members.iter().position(|x| *x == id) {
+            self.trip_members.remove(pos);
+            return;
+        }
+        if let Err(err) = pet.can_expedition() {
+            self.err(err.to_string());
+            return;
+        }
+        if self.gs.pets_on_expedition().contains(&id) {
+            self.err("Этот питомец уже в походе.".to_string());
+            return;
+        }
+        self.trip_members.push(id);
+    }
+
+    /// Enter на текущем шаге: подтвердить выбор и перейти дальше.
+    fn trip_confirm(&mut self) {
+        match self.trip_step {
+            TripStep::Route => self.trip_step = TripStep::Duration,
+            TripStep::Duration => self.trip_step = TripStep::Pets,
+            TripStep::Pets => {
+                if self.trip_members.is_empty() {
+                    self.err("Отметьте хотя бы одного питомца.".to_string());
+                    return;
+                }
+                let route = self.trip_route;
+                let dur = self.trip_dur;
+                let members = self.trip_members.clone();
+                self.trip_send(route, dur, members);
+            }
+        }
+    }
+
+    fn trip_send(&mut self, kind: usize, dur: usize, members: Vec<u64>) {
+        let r = self.gs.start_expedition(kind, dur, members, now_secs());
+        match r {
+            Ok(msg) => {
+                self.message = Some((msg, false));
+                self.trip_step = TripStep::Route;
+                self.trip_members.clear();
+            }
+            Err(err) => self.message = Some((err, true)),
         }
     }
 
@@ -2839,15 +3190,26 @@ impl App {
                     .get(1)
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(0);
-                if n == 0 {
-                    self.err("Использование: c НОМЕР_РЕЦЕПТА".to_string());
-                } else {
-                    let r = self.gs.cook(n - 1);
-                    self.report(r);
+                self.cook(n);
+            }
+            _ => {
+                // клик по метке [c3]
+                if let Some(rest) = cmd.strip_prefix('c') {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        self.cook(n);
+                    }
                 }
             }
-            _ => {}
         }
+    }
+
+    fn cook(&mut self, n: usize) {
+        if n == 0 || n > DISHES.len() {
+            self.err("Нет такого рецепта.".to_string());
+            return;
+        }
+        let r = self.gs.cook(n - 1);
+        self.report(r);
     }
 
     /// Кухня: рецепты, что можно приготовить из текущих продуктов,
@@ -2856,8 +3218,6 @@ impl App {
         let gs = &self.gs;
         let mut out = Vec::new();
         out.push(section("Кухня", width));
-        out.push(dim("c N — приготовить блюдо · 1-9 — скормить блюдо питомцу · Esc — назад"));
-        out.push(String::new());
         // чего сколько лежит по категориям
         let mut avail = String::new();
         for cat in FoodCategory::ALL.iter().copied() {
@@ -2872,45 +3232,68 @@ impl App {
             }
         }
         if avail.is_empty() {
-            out.push(c("Продуктов нет совсем.", YELLOW));
+            out.push(c(
+                "Продуктов нет. Их приносят походы и продаёт рынок.",
+                YELLOW,
+            ));
         } else {
-            out.push(format!("{} {}", c("Продукты:", DARKGRAY), avail));
+            out.push(format!("{} {}", c("На складе:", DARKGRAY), avail));
         }
         out.push(String::new());
-        out.push(section("Рецепты", width));
+        out.push(section("Что можно приготовить", width));
+        let cooked = gs.player.inventory.total_dishes();
+        if cooked > 0 {
+            out.push(dim(format!(
+                "Готовых блюд в запасе: {}. Скормить их можно в карточке питомца (d).",
+                cooked
+            )));
+        } else {
+            out.push(dim(
+                "Готовое блюдо кормится из карточки питомца (d) — оно даёт больше радости, чем сырой продукт.",
+            ));
+        }
+        out.push(String::new());
         for (i, dish) in DISHES.iter().enumerate() {
-            let have = gs.can_cook(i);
+            let can = gs.can_cook(i);
             let stock = gs.player.inventory.dish_count(i);
-            let req: Vec<String> = {
-                let mut parts: Vec<(FoodCategory, u32)> = Vec::new();
-                for cat in dish.requires {
-                    match parts.iter_mut().find(|(c, _)| c == cat) {
-                        Some((_, n)) => *n += 1,
-                        None => parts.push((*cat, 1)),
-                    }
+            let mut parts: Vec<(FoodCategory, u32)> = Vec::new();
+            for cat in dish.requires {
+                match parts.iter_mut().find(|(c, _)| c == cat) {
+                    Some((_, n)) => *n += 1,
+                    None => parts.push((*cat, 1)),
                 }
-                parts.iter().map(|(c, n)| c.name().to_string() + "×" + &n.to_string()).collect()
+            }
+            let req: Vec<String> = parts
+                .iter()
+                .map(|(c, n)| format!("{}×{}", c.name(), n))
+                .collect();
+            let label = c(format!("[c{}]", i + 1), if can { GREEN } else { DARKGRAY });
+            let name = pad_right(
+                &c(dish.name, if can { WHITE } else { DARKGRAY }),
+                22,
+            );
+            let stock_note = if stock > 0 {
+                c(format!(" ×{}", stock), GREEN)
+            } else {
+                String::new()
             };
-            let color = if have { WHITE } else { DARKGRAY };
             out.push(format!(
-                "{} {} {} {}",
-                c(format!("[{}]", i + 1), DARKGRAY),
-                pad_right(&c(dish.name, color), 22),
-                dim(req.join(", ")),
-                if stock > 0 {
-                    c(format!("×{}", stock), GREEN)
-                } else {
-                    String::new()
-                }
+                "{} {} {}{}",
+                label,
+                name,
+                dim(req.join(" + ")),
+                stock_note
             ));
             out.push(format!(
-                "     {}",
+                "      {}",
                 dim(format!(
-                    "сытость +{}, радость +{}, здоровье +{}",
-                    dish.satiety, dish.joy, dish.health
+                    "сытость +{}, радость +{}, здоровье +{}, связь +{}",
+                    dish.satiety, dish.joy, dish.health, dish.bond
                 ))
             ));
         }
+        out.push(String::new());
+        out.push(dim("Метки серые — не хватает продуктов. За продуктами идите в поход."));
         out
     }
 
@@ -3132,11 +3515,29 @@ impl App {
         Ok(())
     }
 
-    fn draw_tui(&mut self, rows: usize, cols: usize) {
-        let _ = cols;
+    /// Пересобрать карту кликабельных меток по текущему кадру.
+    fn refresh_hotspots(&mut self) {
         let text = self.render();
         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-        let hotspots = hotspots_for(&self.screen, &lines);
+        let hot = hotspots_for(&self.screen, &lines);
+        let rows = self.last_rows.max(6);
+        let max = rows.saturating_sub(2).max(6);
+        let start = self.scroll.min(lines.len().saturating_sub(max));
+        self.last_hotspots = hot
+            .into_iter()
+            .filter(|h| h.y >= start && h.y < start + max)
+            .map(|mut h| {
+                h.y -= start;
+                h
+            })
+            .collect();
+    }
+
+    fn draw_tui(&mut self, rows: usize, cols: usize) {
+        let _ = cols;
+        self.last_rows = rows;
+        let text = self.render();
+        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
         let max = rows.saturating_sub(2).max(6);
         let max_scroll = lines.len().saturating_sub(max);
         if self.scroll > max_scroll {
@@ -3175,19 +3576,23 @@ impl App {
         }
         out.push_str("\x1b[J");
         tui::draw(&out);
-        self.last_hotspots = hotspots
-            .into_iter()
-            .filter(|h| h.y >= start && h.y < end)
-            .map(|mut h| {
-                h.y -= start;
-                h
-            })
-            .collect();
+        self.refresh_hotspots();
+    }
+
+    /// Прогон события интерфейса из тестов (клавиша, клик).
+    pub fn on_event_for_test(&mut self, ev: tui::Event) {
+        self.on_event(ev);
     }
 
     fn on_event(&mut self, ev: tui::Event) {
         match ev {
-            tui::Event::Key(Key::Char(ch)) => self.key_char(ch),
+            tui::Event::Key(Key::Char(ch)) => {
+                if ch == ' ' && matches!(self.screen, Screen::Expeditions) {
+                    self.trip_toggle_cursor();
+                } else {
+                    self.key_char(ch);
+                }
+            }
             tui::Event::Key(Key::Enter) => self.submit_input(),
             tui::Event::Key(Key::Esc) => {
                 if !self.input.is_empty() {
@@ -3208,8 +3613,20 @@ impl App {
             tui::Event::Key(Key::Tab) => self.switch_tab(1),
             tui::Event::Key(Key::Left) => self.arrow(-1),
             tui::Event::Key(Key::Right) => self.arrow(1),
-            tui::Event::Key(Key::Up) => self.scroll = self.scroll.saturating_sub(2),
-            tui::Event::Key(Key::Down) => self.scroll += 2,
+            tui::Event::Key(Key::Up) => {
+                if matches!(self.screen, Screen::World | Screen::Zones | Screen::Expeditions) {
+                    self.move_cursor(-1);
+                } else {
+                    self.scroll = self.scroll.saturating_sub(2);
+                }
+            }
+            tui::Event::Key(Key::Down) => {
+                if matches!(self.screen, Screen::World | Screen::Zones | Screen::Expeditions) {
+                    self.move_cursor(1);
+                } else {
+                    self.scroll += 2;
+                }
+            }
             tui::Event::Key(Key::PageUp) => self.scroll = self.scroll.saturating_sub(10),
             tui::Event::Key(Key::PageDown) => self.scroll += 10,
             tui::Event::Scroll(d) => {
@@ -3225,21 +3642,46 @@ impl App {
         }
     }
 
-    /// Стрелки влево/вправо: на карте двигают выбор земли,
-    /// на остальных вкладках раздела переключают подвкладку.
+    /// Стрелка влево/вправо листает подвкладки на любом экране — одно
+    /// и то же действие везде. Выбор земли и походов живёт на ↑/↓.
     fn arrow(&mut self, dir: i32) {
         if !self.input.is_empty() {
             return;
         }
-        if matches!(self.screen, Screen::World) {
-            if matches!(self.screen, Screen::World) {
+        self.switch_tab(dir);
+    }
+
+    /// Стрелка вверх/вниз двигает курсор выбора в текущем списке.
+    fn move_cursor(&mut self, dir: i32) {
+        if !self.input.is_empty() {
+            return;
+        }
+        match self.screen {
+            Screen::World | Screen::Zones => {
                 let len = REGIONS.len() as i32;
                 let cur = self.zone_cursor as i32;
                 self.zone_cursor = (cur + dir).rem_euclid(len) as usize;
             }
-            return;
+            Screen::Expeditions => match self.trip_step {
+                TripStep::Route => {
+                    let len = EXPEDITIONS.len() as i32;
+                    self.trip_route = (self.trip_route as i32 + dir).rem_euclid(len) as usize;
+                }
+                TripStep::Duration => {
+                    let len = EXPEDITION_DURATIONS.len() as i32;
+                    self.trip_dur = (self.trip_dur as i32 + dir).rem_euclid(len) as usize;
+                }
+                TripStep::Pets => {
+                    // по шагу состава курсор ходит по списку питомцев
+                    if self.gs.pets.is_empty() {
+                        return;
+                    }
+                    let len = self.gs.pets.len() as i32;
+                    self.pet_cursor = (self.pet_cursor as i32 + dir).rem_euclid(len) as usize;
+                }
+            },
+            _ => {}
         }
-        self.switch_tab(dir);
     }
 
     fn key_char(&mut self, ch: char) {
@@ -3255,6 +3697,12 @@ impl App {
         }
         if ch.is_ascii_digit() && matches!(self.screen, Screen::Feed(_)) {
             self.input.push(ch);
+            self.input_mode = true;
+            return;
+        }
+        if ch.is_alphabetic() && needs_argument(&self.screen, &ch.to_string()) {
+            // команде нужен аргумент — открываем строку ввода, а не шлём её пустой
+            self.input = format!("{} ", ch);
             self.input_mode = true;
             return;
         }
@@ -3275,7 +3723,7 @@ impl App {
             Screen::World => "b".contains(ch),
             Screen::Zones => "bwr".contains(ch),
             Screen::Battle => "fbsi".contains(ch),
-            Screen::Expeditions => "bnc".contains(ch),
+            Screen::Expeditions => ch.is_ascii_digit() || "bnc".contains(ch),
             Screen::Home => "b".contains(ch),
             Screen::Storage => "bc".contains(ch),
             Screen::Kitchen => "bc".contains(ch),
@@ -3294,7 +3742,12 @@ impl App {
         self.input.clear();
         self.input_mode = false;
         if cmd.is_empty() {
-            if matches!(self.screen, Screen::Battle) {
+            // Enter подтверждает выбор: в бою — ход, в походе — шаг,
+            // на карте — переход на арену, на арене — бой
+            if matches!(
+                self.screen,
+                Screen::Battle | Screen::Expeditions | Screen::World | Screen::Zones
+            ) {
                 self.dispatch("");
             }
             return;
@@ -3315,6 +3768,10 @@ impl App {
     fn click_at(&mut self, x: u16, y: u16) {
         let row = y.saturating_sub(1) as usize;
         let col = x as usize;
+        // Считаем цели заново по текущему состоянию: если кадр ещё не
+        // перерисован после смены экрана, старый список увёл бы клик
+        // в чужую кнопку — на Windows это выглядело как «случайные действия».
+        self.refresh_hotspots();
         let hit = self
             .last_hotspots
             .iter()
@@ -3724,11 +4181,7 @@ fn region_card_big(region: &Region, unlocked: bool, gs: &GameState) -> Vec<Strin
                 c("║", color)
             ));
         } else {
-            let mut line = String::new();
-            while line.chars().count() < w - 2 {
-                line.push_str(region.terrain.glyphs());
-            }
-            let line: String = line.chars().take(w - 2).collect();
+            let line = terrain_line(region.terrain, w - 2, row);
             out.push(format!(
                 "{} {} {}",
                 c("║", color),
@@ -3755,32 +4208,50 @@ fn region_card_big(region: &Region, unlocked: bool, gs: &GameState) -> Vec<Strin
     out
 }
 
+/// Полоса рельефа нужной ширины: символы берутся из набора рельефа
+/// вперемешку с пробелами, чтобы местность не выглядела обоями.
+fn terrain_line(terrain: crate::data::Terrain, width: usize, row: usize) -> String {
+    let glyphs: Vec<char> = terrain.glyphs().chars().collect();
+    if glyphs.is_empty() {
+        return " ".repeat(width);
+    }
+    let mut out = String::with_capacity(width);
+    for i in 0..width {
+        // каждый ряд начинается со смещения, поэтому узор не повторяется
+        let idx = (i + row * 2) % glyphs.len();
+        let sparse = (i + row) % 5 == 3;
+        if sparse {
+            out.push(' ');
+        } else {
+            out.push(glyphs[idx]);
+        }
+    }
+    out
+}
+
 /// Маленькая карточка соседней земли.
 fn region_card_small(region: &Region, _gs: &GameState) -> Vec<String> {
     let w = 16usize;
     let color = DARKGRAY;
     let mut out = Vec::new();
     out.push(c(format!("╭{}╮", "─".repeat(w)), color));
-    let glyphs: String = region.terrain.glyphs().repeat(w).chars().take(w - 2).collect();
-    out.push(format!(
-        "{} {} {}",
-        c("│", color),
-        c(&glyphs, color),
-        c("│", color)
-    ));
-    out.push(format!(
-        "{} {} {}",
-        c("│", color),
-        pad_center(&c(truncate_visible(region.name(), w - 2), region.color()), w - 2),
-        c("│", color)
-    ));
-    let glyphs: String = region.terrain.glyphs().repeat(w).chars().take(w - 2).collect();
-    out.push(format!(
-        "{} {} {}",
-        c("│", color),
-        c(&glyphs, color),
-        c("│", color)
-    ));
+    for row in 0..2 {
+        let line = terrain_line(region.terrain, w - 2, row);
+        out.push(format!(
+            "{} {} {}",
+            c("│", color),
+            c(&line, color),
+            c("│", color)
+        ));
+        if row == 0 {
+            out.push(format!(
+                "{} {} {}",
+                c("│", color),
+                pad_center(&c(truncate_visible(region.name(), w - 2), region.color()), w - 2),
+                c("│", color)
+            ));
+        }
+    }
     out.push(c(format!("╰{}╯", "─".repeat(w)), color));
     out.push(c(
         format!("{} ур.{}", region.element().symbol(), region.level()),
@@ -3814,26 +4285,36 @@ fn pack_cards(cards: &[Option<Vec<String>>; 3], gap: usize) -> Vec<String> {
 
 /// Полоса земель: номера, иконки и подчёркнутая текущая.
 fn region_strip(regions: &[Region], cursor: usize, gs: &GameState, width: usize) -> String {
+    // Полоса земель: текущая земля крупно и с номером, остальные — точками,
+    // чтобы видеть, сколько всего открыто и где мы сейчас.
+    let mut out = Vec::new();
     let mut marks = String::new();
     let mut nums = String::new();
     for (i, region) in regions.iter().enumerate() {
         let unlocked = gs.squad_avg_level() >= region.level() as f32;
-        let color = if i == cursor {
-            region.color()
-        } else if unlocked {
-            GRAY
-        } else {
-            DARKGRAY
-        };
-        marks.push_str(&c(region.terrain.mark(), color));
         if i == cursor {
+            marks.push_str(&c(region.terrain.mark(), region.color()));
             nums.push('^');
         } else {
+            let color = if unlocked { GRAY } else { DARKGRAY };
+            marks.push_str(&c(region.terrain.mark(), color));
+            nums.push(' ');
+        }
+        if (i + 1) % 10 == 0 && i + 1 < regions.len() {
+            marks.push(' ');
             nums.push(' ');
         }
     }
-    let _ = width;
-    format!("{}\n{}", marks, c(&nums, ORANGE))
+    let head = format!(
+        "{} {} {}",
+        c(format!("Земля {} из {}", cursor + 1, regions.len()), WHITE),
+        c(regions[cursor].name(), regions[cursor].color()),
+        dim("— ↑ ↓ листать")
+    );
+    out.push(head);
+    out.push(truncate_visible(&marks, width));
+    out.push(c(&nums, ORANGE));
+    out.join("\n")
 }
 
 fn pad_center(text: &str, width: usize) -> String {
@@ -3913,7 +4394,7 @@ fn needs_argument(screen: &Screen, cmd: &str) -> bool {
     }
     let letter = cmd.chars().next().unwrap();
     match screen {
-        Screen::PetDetail(_) => "yukir".contains(letter),
+        Screen::PetDetail(_) => "yukird".contains(letter),
         Screen::Squad => "ac".contains(letter),
         Screen::Zones => "wr".contains(letter),
         Screen::Battle => "si".contains(letter),
@@ -3926,6 +4407,37 @@ fn needs_argument(screen: &Screen, cmd: &str) -> bool {
 
 pub fn hotspots_for(screen: &Screen, lines: &[String]) -> Vec<Hotspot> {
     let mut out: Vec<Hotspot> = Vec::new();
+
+    // Клик по названию подвкладки в строке разделов: ищем имена вкладок
+    // в первых строках кадра — метки в интерфейсе не нужны.
+    {
+        let section = screen.section();
+        if section != Section::None {
+            let tabs = Screen::tabs(section);
+            if tabs.len() > 1 {
+                for (y, raw) in lines.iter().take(6).enumerate() {
+                    let plain = strip_ansi(raw);
+                    let chars: Vec<char> = plain.chars().collect();
+                    let mut hits: Vec<(usize, usize, String)> = Vec::new();
+                    for (i, tab) in tabs.iter().enumerate() {
+                        let name: Vec<char> = tab.name().chars().collect();
+                        if name.is_empty() || name.len() > chars.len() {
+                            continue;
+                        }
+                        for start in 0..=chars.len() - name.len() {
+                            if chars[start..start + name.len()] == name[..] {
+                                hits.push((start, start + name.len() - 1, format!("t{}", i + 1)));
+                                break;
+                            }
+                        }
+                    }
+                    for (x0, x1, cmd) in hits {
+                        out.push(Hotspot { y, x0, x1, cmd });
+                    }
+                }
+            }
+        }
+    }
     for (y, raw) in lines.iter().enumerate() {
         let plain = strip_ansi(raw);
         let chars: Vec<char> = plain.chars().collect();
@@ -3958,25 +4470,36 @@ pub fn hotspots_for(screen: &Screen, lines: &[String]) -> Vec<Hotspot> {
             }
         }
 
-        // любые метки вида [x] внутри строки (вкладки магазина и т.п.)
+        // любые метки внутри строки: [x], [r1], [c3], [y2] — клик отправляет
+        // ровно то, что написано в скобках
         let mut j = 0;
-        while j + 2 < chars.len() {
-            if chars[j] == '[' && chars[j + 2] == ']' && chars[j + 1].is_ascii_alphanumeric() {
-                let mut cmd = chars[j + 1].to_string();
-                if needs_argument(screen, &cmd) {
-                    cmd.push(' ');
+        while j < chars.len() {
+            if chars[j] == '[' {
+                if let Some(rel) = chars[j + 1..].iter().position(|c| *c == ']') {
+                    let token: Vec<char> = chars[j + 1..j + 1 + rel].to_vec();
+                    let fits = !token.is_empty()
+                        && token.len() <= 4
+                        && token
+                            .iter()
+                            .all(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == ' ');
+                    if fits {
+                        let cmd: String = token.iter().filter(|c| c.is_ascii_alphanumeric()).collect();
+                        if !cmd.is_empty() {
+                            push(j + 1, j + 2 + rel, cmd);
+                        }
+                        j += 2 + rel;
+                        continue;
+                    }
                 }
-                push(j + 1, j + 3, cmd);
-                j += 3;
-            } else {
-                j += 1;
             }
+            j += 1;
         }
 
-        // строки действий: u1, y2, i3, k1 (в начале или через пробел)
+        // строки действий без скобок: u1, y2, i3, k1, d3 (в начале или через пробел)
         for j in 0..chars.len().saturating_sub(1) {
             let starts_token = j == 0 || chars[j - 1] == ' ';
-            if starts_token && "uyik".contains(chars[j]) && chars[j + 1].is_ascii_digit() {
+            if starts_token && "uyikdp".contains(chars[j]) && chars[j + 1].is_ascii_digit() {
+                // u1 → «u 1»: обработчик ждёт команду и аргумент отдельно
                 push(j + 1, j + 3, format!("{} {}", chars[j], chars[j + 1]));
             }
         }
@@ -4025,5 +4548,93 @@ mod tests {
         let hot = hotspots_for(&Screen::Zones, &lines);
         let h = hot.iter().find(|h| h.cmd == "12").unwrap();
         assert_eq!((h.x0, h.x1), (1, 4));
+    }
+
+    #[test]
+    fn finds_multi_letter_labels() {
+        let lines = vec![
+            "[r1] Луговые тропы".to_string(),
+            "  [d2] 1 час".to_string(),
+            "  [c3] Каша с мёдом".to_string(),
+        ];
+        let hot = hotspots_for(&Screen::Expeditions, &lines);
+        assert!(hot.iter().any(|h| h.cmd == "r1" && h.y == 0));
+        assert!(hot.iter().any(|h| h.cmd == "d2" && h.y == 1));
+        assert!(hot.iter().any(|h| h.cmd == "c3" && h.y == 2));
+    }
+
+    #[test]
+    fn tabs_are_clickable_by_name() {
+        let lines = vec![
+            "Мировоззрение".to_string(),
+            "Мир · Карта · · Арена · ▓ Походы ▓".to_string(),
+        ];
+        let hot = hotspots_for(&Screen::Expeditions, &lines);
+        assert!(hot.iter().any(|h| h.cmd == "t1" && h.y == 1), "карта кликабельна");
+        assert!(hot.iter().any(|h| h.cmd == "t2" && h.y == 1), "арена кликабельна");
+        assert!(hot.iter().any(|h| h.cmd == "t3" && h.y == 1), "походы кликабельны");
+    }
+
+    fn test_app() -> App {
+        let gs = crate::game::GameState::new("Тест");
+        let mut app = App::new(gs, "x.save".into());
+        app.autosave = false;
+        app
+    }
+
+    #[test]
+    fn arrows_switch_tabs_but_not_zone() {
+        let mut app = test_app();
+        app.screen = Screen::Expeditions;
+        let zone_before = app.zone_cursor;
+        app.arrow(1);
+        // стрелка вправо листает подвкладки, землю не трогает
+        assert_eq!(app.zone_cursor, zone_before);
+        assert_ne!(app.screen, Screen::Expeditions);
+    }
+
+    #[test]
+    fn up_down_moves_zone_cursor() {
+        let mut app = test_app();
+        app.screen = Screen::World;
+        app.move_cursor(1);
+        assert_eq!(app.zone_cursor, 1);
+        app.move_cursor(-1);
+        assert_eq!(app.zone_cursor, 0);
+    }
+
+    #[test]
+    fn n_key_opens_input_instead_of_failing() {
+        let mut app = test_app();
+        app.screen = Screen::Expeditions;
+        app.key_char('n');
+        assert!(app.input_mode, "команда с аргументом открывает строку ввода");
+        assert_eq!(app.input, "n ");
+        assert!(app.message.is_none(), "ошибки «нет такого похода» быть не должно");
+    }
+
+    #[test]
+    fn trip_wizard_walks_three_steps() {
+        let mut app = test_app();
+        app.screen = Screen::Expeditions;
+        assert_eq!(app.trip_step, TripStep::Route);
+        app.handle("2");
+        assert_eq!(app.trip_route, 1);
+        assert_eq!(app.trip_step, TripStep::Duration);
+        app.handle("3");
+        assert_eq!(app.trip_dur, 2);
+        assert_eq!(app.trip_step, TripStep::Pets);
+        // Esc на последнем шаге возвращает на предыдущий, а не выкидывает с экрана
+        app.back();
+        assert_eq!(app.trip_step, TripStep::Duration);
+        assert_eq!(app.screen, Screen::Expeditions);
+    }
+
+    #[test]
+    fn tab_command_jumps_to_subtab() {
+        let mut app = test_app();
+        app.screen = Screen::World;
+        app.handle("t3");
+        assert_eq!(app.screen, Screen::Expeditions);
     }
 }
