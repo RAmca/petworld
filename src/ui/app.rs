@@ -2536,7 +2536,15 @@ impl App {
                         self.err("Такого блюда нет в запасе — сначала приготовьте.".to_string());
                         return;
                     }
+                    let name = self
+                        .gs
+                        .pet(pet)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_default();
                     let r = self.gs.feed_dish(pet, n - 1);
+                    if r.is_ok() {
+                        self.gs.log(format!("{} съел(а) блюдо с кухни.", name));
+                    }
                     self.report(r);
                 }
             }
