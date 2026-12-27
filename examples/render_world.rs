@@ -20,6 +20,7 @@ fn main() {
         pet.stage = 4;
         pet.nickname = name.into();
         pet.bond = 80.0;
+        pet.refresh_abilities();
         gs.pets.push(pet);
         id
     };

@@ -1527,9 +1527,9 @@ impl App {
                         out.push(format!(
                             "{} {} {} {}",
                             c(format!("[{}]", pos + 1), DARKGRAY),
-                            pad_right(&c(def.name, color), 24),
+                            pad_right(&c(truncate_visible(def.name, 24), color), 24),
                             pad_right(&format!("{}эн", def.cost), 6),
-                            dim(def.desc)
+                            dim(truncate_visible(def.desc, width.saturating_sub(38)))
                         ));
                     }
                 }
