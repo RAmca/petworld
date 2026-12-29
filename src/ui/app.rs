@@ -2337,7 +2337,13 @@ impl App {
         }
 
         out.push(section("Почта", width));
-        out.push(dim("Соседи пишут один-три раза в день. Пока не прочитано два письма, новых не будет."));
+        for line in wrap(
+            "Соседи пишут один-три раза в день. Пока не прочитано два письма, новых не будет.",
+            width,
+            "",
+        ) {
+            out.push(dim(line));
+        }
         out.push(String::new());
         if gs.mail.is_empty() {
             out.push(dim("Почтовый ящик пуст."));
@@ -2379,8 +2385,6 @@ impl App {
                 out.push(format!("  {}", c(line, YELLOW)));
             }
         }
-        out.push(String::new());
-        out.push(c("1-9 открыть письмо · d выбросить разобранные · Esc назад", GRAY));
         out
     }
 
@@ -2549,10 +2553,6 @@ impl App {
         out.push(section("Откуда берутся яйца", width));
         out.push(dim(
             "Яйца находят в походах, выбивают из боссов, покупают в магазине и получают в алтаре.",
-        ));
-        out.push(String::new());
-        out.push(dim(
-            "1-9 вылупить · u N ускорить (25 мин за 1 эликсир) · Esc назад",
         ));
         out
     }
