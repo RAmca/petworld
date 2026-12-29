@@ -1457,7 +1457,7 @@ impl App {
         }
         out.push(String::new());
         // список земель полосой с двумя строками номеров и иконок
-        out.push(region_strip(REGIONS, cursor, gs, width));
+        out.extend(region_strip(REGIONS, cursor, gs, width));
         out.push(String::new());
         out.push(section("О земле", width));
         out.push(format!(
@@ -2220,22 +2220,34 @@ impl App {
             }
             out.push(String::new());
             out.push(section("Сумка", width));
-            let mut gear_line = Vec::new();
+            // Снаряжение упаковываем по ширине: на 80 колонках восемь видов
+            // в одну строку не влезали и последний обрезался в «◉…».
+            let mut gear_line = String::new();
+            let mut any = false;
             for g in crate::trek::GearKind::ALL {
-                if gs.kit.has(g) {
-                    gear_line.push(c(
-                        format!("{} {}×{}", g.glyph(), g.name(), gs.kit.count(g)),
-                        g.color(),
-                    ));
+                if !gs.kit.has(g) {
+                    continue;
                 }
+                any = true;
+                let piece = format!("{} {}×{}", g.glyph(), g.name(), gs.kit.count(g));
+                let piece_len = crate::ui::fmt::visible_len(&piece);
+                let sep = if gear_line.is_empty() { 0 } else { 2 };
+                if !gear_line.is_empty()
+                    && crate::ui::fmt::visible_len(&gear_line) + sep + piece_len > width
+                {
+                    out.push(c(&gear_line, g.color()));
+                    gear_line.clear();
+                }
+                if !gear_line.is_empty() {
+                    gear_line.push_str("  ");
+                }
+                gear_line.push_str(&piece);
             }
-            if gear_line.is_empty() {
+            if !any {
                 out.push(dim("Сумка пуста — ищите снаряжение в пути."));
-            } else {
-                out.push(gear_line.join("  "));
+            } else if !gear_line.is_empty() {
+                out.push(c(&gear_line, GRAY));
             }
-            out.push(String::new());
-            out.push(c("x — сойти с дороги (добыча останется)", DARKGRAY));
             return out;
         }
 
@@ -4787,6 +4799,9 @@ fn side_by_side(main: &[String], side: &[String], main_w: usize) -> Vec<String> 
         if r.is_empty() {
             out.push(l);
         } else {
+            // Строка тела обязана уложиться в main_w, иначе она заедет под
+            // колонку хроники: pad станет нулём и текст склеится вплотную.
+            let l = crate::ui::fmt::truncate_visible(&l, main_w);
             let pad = main_w.saturating_sub(crate::ui::fmt::visible_len(&l));
             out.push(format!("{}{} {}", l, " ".repeat(pad), r));
         }
@@ -5024,7 +5039,7 @@ fn pack_cards(cards: &[Option<Vec<String>>; 3], gap: usize) -> Vec<String> {
 }
 
 /// Полоса земель: номера, иконки и подчёркнутая текущая.
-fn region_strip(regions: &[Region], cursor: usize, gs: &GameState, width: usize) -> String {
+fn region_strip(regions: &[Region], cursor: usize, gs: &GameState, width: usize) -> Vec<String> {
     // Полоса земель: текущая земля крупно и с номером, остальные — точками,
     // чтобы видеть, сколько всего открыто и где мы сейчас.
     let mut out = Vec::new();
@@ -5053,8 +5068,13 @@ fn region_strip(regions: &[Region], cursor: usize, gs: &GameState, width: usize)
     );
     out.push(head);
     out.push(truncate_visible(&marks, width));
-    out.push(c(&nums, ORANGE));
-    out.join("\n")
+    // Под курсором ставим «^», но после обрезки полосы он может уехать за
+    // край — тогда просто не рисуем строку-указатель.
+    let nums = truncate_visible(&nums, width);
+    if nums.contains('^') {
+        out.push(c(&nums, ORANGE));
+    }
+    out
 }
 
 fn pad_center(text: &str, width: usize) -> String {
@@ -5376,5 +5396,39 @@ mod tests {
         app.screen = Screen::World;
         app.handle("t3");
         assert_eq!(app.screen, Screen::Expeditions);
+    }
+
+    /// Тело не должно упираться в колонку хроники.
+    ///
+    /// Ровно этот дефект ловился на широком окне: строка тела оказывалась
+    /// длиннее `main_w`, отступ обнулялся, и хроника приклеивалась к тексту
+    /// без единого пробела.
+    #[test]
+    fn side_by_side_keeps_a_gap() {
+        let main = vec![
+            "короткая строка".to_string(),
+            "О".repeat(60),
+            String::new(),
+        ];
+        let side = vec![
+            "╭─ Хроника ─╮".to_string(),
+            "│ запись    │".to_string(),
+            "╰───────────╯".to_string(),
+        ];
+        let out = side_by_side(&main, &side, 20);
+        for (i, line) in out.iter().enumerate() {
+            // escape-последовательности не занимают колонок: обрезка добавляет
+            // сброс цвета, и без очистки индекс уезжает.
+            let plain = crate::ui::fmt::strip_ansi(line);
+            let chars: Vec<char> = plain.chars().collect();
+            // колонка хроники начинается ровно с main_w+1; перед ней пробел
+            let want: char = side[i].chars().next().unwrap();
+            assert_eq!(
+                chars.get(21),
+                Some(&want),
+                "строка {i}: хроника не на своей колонке: {line:?}"
+            );
+            assert_eq!(chars[20], ' ', "строка {i}: нет зазора перед хроникой");
+        }
     }
 }
