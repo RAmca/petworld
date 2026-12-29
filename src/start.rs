@@ -367,9 +367,7 @@ fn run_classic(dir: &Path) -> Option<PathBuf> {
 fn run_tui(dir: &Path) -> Option<PathBuf> {
     let mut term = Terminal::enter(true)?;
     let mut menu = Menu::new(dir.to_path_buf());
-    let (rows, cols) = Terminal::size();
-    std::env::set_var("COLUMNS", cols.to_string());
-    std::env::set_var("LINES", rows.to_string());
+    let (mut rows, mut cols) = Terminal::size();
     // в меню читаем stdin сами, с таймаутом: отдельный поток-читатель
     // пережил бы меню и украл ввод у игры
     #[cfg(unix)]
@@ -381,6 +379,16 @@ fn run_tui(dir: &Path) -> Option<PathBuf> {
         .status();
     let mut parser = Parser::new();
     loop {
+        // окно могли растянуть, пока висело меню — спрашиваем каждый кадр
+        if let Some((r, c)) = Terminal::size_live() {
+            let (r, c) = (r.max(10), c.max(20));
+            if (r, c) != (rows, cols) {
+                rows = r;
+                cols = c;
+            }
+        }
+        std::env::set_var("COLUMNS", cols.to_string());
+        std::env::set_var("LINES", rows.to_string());
         let lines = menu.lines(cols.saturating_sub(2));
         let max = rows.saturating_sub(1).max(8);
         let mut out = String::new();

@@ -264,6 +264,10 @@ fn ui_renders_all_screens_without_panic() {
         Screen::World,
         Screen::Zones,
         Screen::Expeditions,
+        Screen::Trek,
+        Screen::Mail,
+        Screen::Chronicle,
+        Screen::Feed(fire),
         Screen::Home,
         Screen::Shop,
         Screen::Incubator,
@@ -297,6 +301,81 @@ fn ui_renders_all_screens_without_panic() {
     let rendered = app.render();
     assert!(rendered.contains("Ваш ход"));
     fmt::set_color(true);
+}
+
+/// Кадр обязан помещаться в терминал на любой вменяемой ширине.
+///
+/// Ровно этот дефект был в багрепорте: на окне в 66 колонок кадр рисовался
+/// шириной 64 плюс колонка хроники, терминал переносил строки, и левая часть
+/// интерфейса уезжала под правую.
+#[test]
+fn frame_fits_terminal_at_any_width() {
+    fmt::set_color(false);
+    let mut gs = fresh_game();
+    let fire = add_pet(&mut gs, Element::Fire, 12, 3);
+    let water = add_pet(&mut gs, Element::Water, 20, 4);
+    gs.squads[0].members = vec![fire, water];
+    for pet in gs.pets.iter_mut() {
+        pet.asleep = true;
+    }
+    // хроника не пустая: именно она в баге вылезала поверх левой части кадра
+    for i in 0..6 {
+        gs.chronicle.say_now(
+            1_000 + i * petworld::chronicle::MIN_GAP,
+            Some("Искра"),
+            "проверяет, не осталось ли чего в миске",
+            petworld::chronicle::Kind::World,
+            petworld::pet::Mood::Asleep,
+            Some("(сквозь сон)"),
+        );
+    }
+    let mut app = App::new(gs, "test.save".into());
+    app.autosave = false;
+    app.clear_screen = false;
+
+    let screens = [
+        Screen::Main,
+        Screen::Pets,
+        Screen::PetDetail(fire),
+        Screen::World,
+        Screen::Zones,
+        Screen::Expeditions,
+        Screen::Trek,
+        Screen::Mail,
+        Screen::Chronicle,
+        Screen::Home,
+        Screen::Kitchen,
+        Screen::Shop,
+        Screen::Altar,
+        Screen::Help,
+    ];
+    for cols in [66usize, 70, 80, 104, 120, 130, 160] {
+        let width = fmt::width_for(cols);
+        app.chronicle_w = if cols >= 130 {
+            46
+        } else if cols >= 104 {
+            34
+        } else {
+            0
+        };
+        for screen in screens.clone() {
+            app.screen = screen.clone();
+            let rendered = app.render_at(width);
+            for line in rendered.lines() {
+                let len = fmt::visible_len(line);
+                assert!(
+                    len <= width,
+                    "{}: строка {len} шире кадра {width} (окно {cols}): {line:?}",
+                    screen_name(&screen)
+                );
+            }
+        }
+    }
+    fmt::set_color(true);
+}
+
+fn screen_name(screen: &Screen) -> String {
+    format!("{screen:?}")
 }
 
 #[test]

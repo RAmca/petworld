@@ -210,7 +210,9 @@ impl GameState {
     }
 
     pub fn squad_pets(&self) -> Vec<&Pet> {
-        let squad = &self.squads[self.active_squad.min(self.squads.len() - 1)];
+        let Some(squad) = self.active_squad_ref() else {
+            return Vec::new();
+        };
         squad
             .members
             .iter()
@@ -219,9 +221,17 @@ impl GameState {
     }
 
     pub fn squad_ids(&self) -> Vec<u64> {
-        self.squads[self.active_squad.min(self.squads.len() - 1)]
-            .members
-            .clone()
+        self.active_squad_ref()
+            .map(|s| s.members.clone())
+            .unwrap_or_default()
+    }
+
+    /// Активный отряд. Индекс может устареть (загрузка старого сейва, ручная
+    /// правка файла), поэтому вместо `len() - 1` — мягкий откат к последнему.
+    pub fn active_squad_ref(&self) -> Option<&Squad> {
+        self.squads
+            .get(self.active_squad)
+            .or_else(|| self.squads.last())
     }
 
     pub fn pets_on_expedition(&self) -> HashSet<u64> {
@@ -425,16 +435,35 @@ impl GameState {
         let Some(pet) = self.squad_voice() else {
             return;
         };
-        let mood = pet.1;
+        let (name, mood) = pet;
         let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
-        let pool = if weather.is_some() {
+        // Спящий питомец не разглядывает мотыльков: у него свой пул фраз.
+        let pool = if mood == crate::pet::Mood::Asleep {
+            crate::chronicle::sleep_lines()
+        } else if weather.is_some() {
             crate::chronicle::weather_lines()
         } else {
             crate::chronicle::idle_lines()
         };
-        let line = *self.rng.pick(pool);
+        // Повтор фразы — признак, что пул вертится вхолостую. Смотрим не одну
+        // последнюю запись, а последние шесть: именно «через раз» и создавало
+        // на скриншоте ощущение заевшей пластинки.
+        // Окно не может быть шире пула: иначе все строки окажутся «недавними»
+        // и лента замолчит навсегда.
+        const WINDOW: usize = 6;
+        let window = WINDOW.min(pool.len().saturating_sub(1)).max(1);
+        let mut line = *self.rng.pick(pool);
+        for _ in 0..6 {
+            if !self.chronicle.said_recently(line, window) {
+                break;
+            }
+            line = *self.rng.pick(pool);
+        }
+        if self.chronicle.said_recently(line, window) {
+            return;
+        }
         let tail = crate::chronicle::mood_tail(mood);
-        self.chronicle.say(now, Some(&pet.0), line, NoteKind::World, mood, tail);
+        self.chronicle.say(now, Some(&name), line, NoteKind::World, mood, tail);
     }
 
     /// Случайный питомец отряда — (имя, настроение).
@@ -1501,7 +1530,7 @@ impl GameState {
 
     pub fn squad_add(&mut self, pet_id: u64) -> Result<String, String> {
         self.pet(pet_id).ok_or("Питомец не найден")?;
-        let idx = self.active_squad;
+        let idx = self.active_squad_index().ok_or("Отряда нет — создайте его.")?;
         let name = self.squads[idx].name.clone();
         if self.squads[idx].members.contains(&pet_id) {
             return Err("Питомец уже в этом отряде.".into());
@@ -1517,13 +1546,24 @@ impl GameState {
     }
 
     pub fn squad_remove(&mut self, pet_id: u64) -> Result<String, String> {
-        let idx = self.active_squad;
+        let idx = self.active_squad_index().ok_or("Отряда нет.")?;
         let before = self.squads[idx].members.len();
         self.squads[idx].members.retain(|m| *m != pet_id);
         if self.squads[idx].members.len() == before {
             return Err("Питомца нет в этом отряде.".into());
         }
         Ok("Питомец убран из отряда.".to_string())
+    }
+
+    /// Индекс активного отряда с проверкой, что такой вообще есть.
+    fn active_squad_index(&self) -> Option<usize> {
+        if self.active_squad < self.squads.len() {
+            Some(self.active_squad)
+        } else if self.squads.is_empty() {
+            None
+        } else {
+            Some(self.squads.len() - 1)
+        }
     }
 
     // ---------------------------------------------------------------- бои ---
@@ -2058,7 +2098,7 @@ impl GameState {
             MAX_PETS,
             self.eggs.len(),
             MAX_EGGS,
-            self.squads[self.active_squad.min(self.squads.len() - 1)].name
+            self.active_squad_ref().map(|s| s.name.as_str()).unwrap_or("—")
         )
     }
 
@@ -2581,6 +2621,66 @@ pub fn affordable(coins: u64, price: u64) -> bool {
 mod tests {
     use super::*;
     use crate::data::species::SPECIES;
+
+    #[test]
+    fn sleeping_pet_gets_sleep_lines_not_idle_ones() {
+        // Скриншот: питомец спит, а хроника рассказывает, как он разглядывает
+        // мотылька. Спящему — только сонные реплики, и без повторов подряд.
+        let mut gs = game_with_pets();
+        gs.squads[0].members = vec![100];
+        for p in gs.pets.iter_mut() {
+            p.asleep = true;
+        }
+        gs.chronicle.clear();
+        let mut now = 10_000;
+        let mut kinds = 0;
+        for _ in 0..12 {
+            now += crate::chronicle::MIN_GAP;
+            gs.chronicle_weather(now);
+            let Some(last) = gs.chronicle.last_text().map(str::to_string) else {
+                continue;
+            };
+            kinds += 1;
+            assert!(
+                crate::chronicle::sleep_lines().contains(&last.as_str()),
+                "спящему досталась бодрая реплика: {last}"
+            );
+        }
+        assert!(kinds >= 3, "хроника почти не писала: {kinds} записей");
+    }
+
+    #[test]
+    fn chronicle_does_not_repeat_the_same_line() {
+        // На скриншоте одна и та же фраза шла через одну. Проверяем именно
+        // НОВЫЕ записи: если за шаг ничего не написалось, сравнивать нечего,
+        // иначе «повтором» объявлялась предыдущая строка.
+        let mut gs = game_with_pets();
+        gs.squads[0].members = vec![100];
+        gs.chronicle.clear();
+        // Фиксированное зерно: иначе тест зависит от системного времени и
+        // падает раз в несколько прогонов на неудачной последовательности.
+        gs.rng = crate::rng::Rng::new(0x1234_5678);
+        let mut now = 20_000;
+        let mut recent: Vec<String> = Vec::new();
+        for _ in 0..30 {
+            now += crate::chronicle::MIN_GAP;
+            let before = gs.chronicle.last_text().map(str::to_string);
+            gs.chronicle_weather(now);
+            let after = gs.chronicle.last_text().map(str::to_string);
+            let Some(written) = after else { continue };
+            if Some(&written) == before.as_ref() {
+                continue;
+            }
+            assert!(
+                !recent.contains(&written),
+                "хроника повторила фразу в пределах шести записей: {written}"
+            );
+            recent.push(written);
+            if recent.len() > 6 {
+                recent.remove(0);
+            }
+        }
+    }
 
     fn game_with_pets() -> GameState {
         let mut gs = GameState::new("Тестер");

@@ -241,6 +241,9 @@ pub struct App {
     pub zone_cursor: usize,
     /// Высота терминала в последнем кадре (для пересчёта зон клика).
     pub last_rows: usize,
+    /// Ширина терминала в последнем кадре. Клики обязаны считаться по той же
+    /// ширине, что и нарисованный кадр, иначе метки съезжают на чужие кнопки.
+    pub last_cols: usize,
     /// Откуда открыли справку — туда и вернёмся по Esc.
     pub help_from: Option<Screen>,
     /// Курсор по списку питомцев (походы, склад).
@@ -302,6 +305,7 @@ impl App {
             banner: None,
             zone_cursor: 0,
             last_rows: 24,
+            last_cols: 84,
             help_from: None,
             pet_cursor: 0,
             chronicle_w: 0,
@@ -366,7 +370,15 @@ impl App {
 
     /// Отрисовка одного кадра (без очистки экрана).
     pub fn render(&self) -> String {
-        let width = crate::ui::fmt::width();
+        self.render_at(crate::ui::fmt::width())
+    }
+
+    /// Кадр под заданную ширину — без оглядки на переменные окружения.
+    ///
+    /// Нужен тестам и примерам: ширину диктует вызывающий, а не `COLUMNS`,
+    /// иначе проверить вёрстку на «чужом» окне невозможно.
+    pub fn render_at(&self, width: usize) -> String {
+        let width = width.max(20);
         let mut out: Vec<String> = Vec::new();
         out.push(self.header(width));
         if let Some(tabs) = self.tabstrip(width) {
@@ -478,22 +490,63 @@ impl App {
     }
 
     fn footer(&self, width: usize) -> String {
+        // Подсказки перечислены по одной и упаковываются в строки по ширине
+        // окна. Раньше каждая подсказка была одной длинной строкой и на узком
+        // терминале просто обрезалась — новичок не видел половины клавиш.
         let hints: Vec<&str> = match &self.screen {
             Screen::Main => vec![
-                "1 питомцы · 2 отряд · 3 мир · 4 походы · 5 рынок · 6 хозяйство · 7 алтарь · 8 склад",
-                "p почта · h хроника · ← → подвкладки · 9 помощь · q выход",
+                "1 питомцы",
+                "2 отряд",
+                "3 мир",
+                "4 походы",
+                "5 рынок",
+                "6 хозяйство",
+                "7 алтарь",
+                "8 склад",
+                "9 помощь",
+                "p почта",
+                "h хроника",
+                "← → подвкладки",
+                "q выход",
             ],
-            Screen::Pets => vec!["цифры 1-9 — выбрать · ← → подвкладки · Esc назад"],
+            Screen::Pets => vec!["цифры 1-9 — выбрать", "← → подвкладки", "Esc назад"],
             Screen::PetDetail(_) => vec![
-                "f кормить · w поить · p играть · t погладить · m помыть · s сон · g тренировка",
-                "y игрушка · u приём · k реликвия · e эволюция · r имя · c наказать · i зелье",
-                "d блюдо · z зум · Esc назад",
+                "f кормить",
+                "w поить",
+                "p играть",
+                "t погладить",
+                "m помыть",
+                "s сон",
+                "g тренировка",
+                "y игрушка",
+                "u приём",
+                "k реликвия",
+                "e эволюция",
+                "r имя",
+                "c наказать",
+                "i зелье",
+                "d блюдо",
+                "z зум",
+                "Esc назад",
             ],
-            Screen::Squad => vec!["цифры — вкл/выкл · a отряд · c имя · ← → подвкладки · Esc назад"],
+            Screen::Squad => vec![
+                "цифры — вкл/выкл",
+                "a отряд",
+                "c имя",
+                "← → подвкладки",
+                "Esc назад",
+            ],
             Screen::World => vec![
-                "↑ ↓ выбрать землю · Enter — арена региона · ← → подвкладки · Esc назад",
+                "↑ ↓ выбрать землю",
+                "Enter — арена региона",
+                "← → подвкладки",
+                "Esc назад",
             ],
-            Screen::Zones => vec!["1-9 — бой (босс выходит сам) · ← → подвкладки · Esc назад"],
+            Screen::Zones => vec![
+                "1-9 — бой (босс выходит сам)",
+                "← → подвкладки",
+                "Esc назад",
+            ],
             Screen::Battle => {
                 if self
                     .gs
@@ -504,52 +557,91 @@ impl App {
                 {
                     vec!["Enter — закончить бой"]
                 } else {
-                    vec!["1-4 приём · s смена · i зелье · f бежать"]
+                    vec!["1-4 приём", "s смена", "i зелье", "f бежать"]
                 }
             }
             Screen::Expeditions => match self.trip_step {
                 TripStep::Route => vec![
-                    "1-6 или ↑ ↓ — маршрут · Enter — дальше · Esc назад",
-                    "Вернувшиеся: k1 забрать · x1 отменить",
+                    "1-6 или ↑ ↓ — маршрут",
+                    "Enter — дальше",
+                    "Esc назад",
                 ],
-                TripStep::Duration => vec![
-                    "1-3 или ↑ ↓ — длительность · Enter — дальше · Esc назад",
-                ],
+                TripStep::Duration => {
+                    vec!["1-3 или ↑ ↓ — длительность", "Enter — дальше", "Esc назад"]
+                }
                 TripStep::Pets => vec![
-                    "↑ ↓ выбрать · Пробел или цифра — отметить · Enter — отправить · Esc назад",
+                    "↑ ↓ выбрать",
+                    "Пробел или цифра — отметить",
+                    "Enter — отправить",
+                    "Esc назад",
                 ],
             },
             Screen::Home => vec![
-                "1 склад · 2 кухня · 3 инкубатор · ← → подвкладки · Esc назад",
+                "1 склад",
+                "2 кухня",
+                "3 инкубатор",
+                "← → подвкладки",
+                "Esc назад",
             ],
-            Screen::Storage => vec!["← → подвкладки · Esc назад · 9 — помощь"],
-            Screen::Kitchen => vec!["c N или клик по блюду — приготовить · Esc назад"],
-            Screen::Incubator => vec!["1-9 вылупить · u ускорить · ← → подвкладки · Esc назад"],
-            Screen::Shop => vec!["1-9 купить · h часовые · d дневные · s продажа · Esc назад"],
-            Screen::Deals => vec!["1 рынок · 2 алтарь · ← → подвкладки · Esc назад"],
+            Screen::Storage => vec!["← → подвкладки", "9 — помощь", "Esc назад"],
+            Screen::Kitchen => vec!["c N или клик по блюду — приготовить", "Esc назад"],
+            Screen::Incubator => vec![
+                "1-9 вылупить",
+                "u ускорить",
+                "← → подвкладки",
+                "Esc назад",
+            ],
+            Screen::Shop => vec![
+                "1-9 купить",
+                "h часовые",
+                "d дневные",
+                "s продажа",
+                "Esc назад",
+            ],
+            Screen::Deals => vec!["1 рынок", "2 алтарь", "← → подвкладки", "Esc назад"],
             Screen::Trek => {
                 if self.gs.treks.is_empty() {
-                    vec!["↑ ↓ маршрут · Enter или цифра — в путь · ← → подвкладки · Esc назад"]
+                    vec![
+                        "↑ ↓ маршрут",
+                        "Enter или цифра — в путь",
+                        "← → подвкладки",
+                        "Esc назад",
+                    ]
                 } else {
-                    vec!["1-3 выбор тропы · Enter — дальше · x — сойти с дороги · Esc назад"]
+                    vec![
+                        "1-3 выбор тропы",
+                        "Enter — дальше",
+                        "x — сойти с дороги",
+                        "Esc назад",
+                    ]
                 }
             }
             Screen::Mail => {
                 if self.mail_open.is_some() {
-                    vec!["1-3 ответ · d выбросить разобранные · Esc к списку"]
+                    vec!["1-3 ответ", "d выбросить разобранные", "Esc к списку"]
                 } else {
-                    vec!["1-9 открыть письмо · d выбросить разобранные · ← → подвкладки · Esc назад"]
+                    vec![
+                        "1-9 открыть письмо",
+                        "d выбросить разобранные",
+                        "← → подвкладки",
+                        "Esc назад",
+                    ]
                 }
             }
-            Screen::Chronicle => vec!["↑ ↓ прокрутка · ← → подвкладки · Esc назад"],
-            Screen::Feed(_) => vec!["цифра — покормить · Esc назад"],
-            Screen::Altar => vec!["b A B — скрестить · r ритуал · цифры — выбрать · Esc назад"],
-            Screen::Branch(_) => vec!["1-3 выбрать стихию · Esc отмена"],
+            Screen::Chronicle => vec!["↑ ↓ прокрутка", "← → подвкладки", "Esc назад"],
+            Screen::Feed(_) => vec!["цифра — покормить", "Esc назад"],
+            Screen::Altar => vec![
+                "b A B — скрестить",
+                "r ритуал",
+                "цифры — выбрать",
+                "Esc назад",
+            ],
+            Screen::Branch(_) => vec!["1-3 выбрать стихию", "Esc отмена"],
             Screen::Help => vec!["Esc назад"],
         };
-        hints
-            .iter()
-            .map(|h| truncate_visible(&c(*h, GRAY), width))
+        pack_hints(&hints, width)
+            .into_iter()
+            .map(|line| c(&line, GRAY))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -790,17 +882,20 @@ impl App {
 
         out.push(String::new());
         out.push(section("Отряд и инкубатор", width));
-        let squad = &gs.squads[gs.active_squad.min(gs.squads.len() - 1)];
+        let squad = gs.active_squad_ref();
         let names: Vec<String> = squad
-            .members
-            .iter()
-            .filter_map(|id| gs.pet(*id))
-            .map(|p| format!("{} (ур.{})", p.display_name(), p.level))
-            .collect();
+            .map(|s| {
+                s.members
+                    .iter()
+                    .filter_map(|id| gs.pet(*id))
+                    .map(|p| format!("{} (ур.{})", p.display_name(), p.level))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         out.push(format!(
             "{} {}  {}",
             c("Отряд:", GRAY),
-            c(&squad.name, CYAN),
+            c(squad.map(|s| s.name.as_str()).unwrap_or("—"), CYAN),
             if names.is_empty() {
                 c("пусто — зайдите в «Отряд»", YELLOW)
             } else {
@@ -1271,8 +1366,9 @@ impl App {
             &format!("Состав активного отряда (до {})", SQUAD_MAX),
             width,
         ));
-        let squad = &gs.squads[gs.active_squad.min(gs.squads.len() - 1)];
-        for id in &squad.members {
+        // Отряда может не быть вовсе (битый сейв) — тогда список пуст, а не паника.
+        let members: &[u64] = gs.active_squad_ref().map(|s| s.members.as_slice()).unwrap_or(&[]);
+        for id in members {
             if let Some(pet) = gs.pet(*id) {
                 out.push(format!(
                     "  {} {} — ур.{} {}",
@@ -1283,13 +1379,13 @@ impl App {
                 ));
             }
         }
-        if squad.members.is_empty() {
+        if members.is_empty() {
             out.push(c("  Пусто. Выбирайте питомцев из списка ниже.", YELLOW));
         }
         out.push(String::new());
         out.push(section("Все питомцы", width));
         for (i, pet) in gs.pets.iter().enumerate() {
-            let in_squad = squad.members.contains(&pet.id);
+            let in_squad = members.contains(&pet.id);
             let busy = gs.pets_on_expedition().contains(&pet.id);
             let mark = if in_squad {
                 c("[+]", GREEN)
@@ -2110,7 +2206,7 @@ impl App {
                     let mut line = format!(
                         "{} {}",
                         c(label, color),
-                        dim(&format!("— {}", pick.hint))
+                        dim(format!("— {}", pick.hint))
                     );
                     if let Some(g) = pick.needs {
                         let tag = format!(" {} {}", g.glyph(), g.name());
@@ -2597,6 +2693,10 @@ impl App {
             "4. Идите на арену: Мир (3) → ↑↓ выберите землю → Enter.",
             "5. Отправьте поход: Мир (3) → Походы, выберите маршрут, время,",
             "   питомцев и нажмите Enter. Поход приносит продукты на кухню.",
+            "6. Загляните в «Далёкий поход»: там этапы, развилки и находки —",
+            "   но дорога требует снаряжения в сумке.",
+            "7. Прочитайте почту (p) и поглядывайте в хронику (h): она",
+            "   рассказывает, что питомцы делают без вас.",
             "",
         ] {
             out.push(if line.is_empty() {
@@ -2606,13 +2706,16 @@ impl App {
             });
         }
 
-        out.push(c("Четыре раздела", GOLD));
+        out.push(c("Пять разделов", GOLD));
         for line in [
             "• Питомцы — список и отряд. В карточке: кормление, игры, мытьё,",
             "  сон, тренировка, игрушки, приёмы, реликвии, эволюция.",
-            "• Мир — карта земель, арена (бои) и походы за добычей.",
+            "• Мир — карта земель, арена (бои), короткие походы и «Далёкий",
+            "  поход»: дорога с развилками, где решают выбор тропы и снаряжение.",
             "• Хозяйство — склад, кухня (готовка блюд) и инкубатор.",
             "• Дела — рынок (часовые и дневные товары) и алтарь (дети, ритуал).",
+            "• Почта — письма соседей (загадки, выбор, заём, гостинец) и хроника:",
+            "  на широком окне она идёт колонкой справа, а на узком — отдельно (h).",
             "",
         ] {
             out.push(if line.is_empty() {
@@ -2760,7 +2863,8 @@ impl App {
             Screen::Zones => Screen::World,
             Screen::Expeditions => Screen::World,
             Screen::Storage | Screen::Kitchen | Screen::Incubator => Screen::Home,
-            Screen::Shop | Screen::Altar => Screen::Home,
+            // рынок и алтарь — вкладки раздела «Дела», туда и возвращаемся
+            Screen::Shop | Screen::Altar => Screen::Deals,
             Screen::Trek => Screen::Expeditions,
             Screen::Mail => {
                 if self.mail_open.take().is_some() {
@@ -4001,12 +4105,11 @@ impl App {
             return self.run();
         };
         self.tui = true;
-        let (rows, cols) = Terminal::size();
-        std::env::set_var("COLUMNS", cols.to_string());
-        std::env::set_var("LINES", rows.to_string());
+        let (mut rows, mut cols) = Terminal::size();
         let rx = tui::spawn_reader();
         let mut parser = tui::Parser::new();
         let mut last_save = Instant::now();
+        let mut last_size_check = Instant::now();
         loop {
             let now = now_secs();
             self.gs.tick(now);
@@ -4014,6 +4117,21 @@ impl App {
                 let _ = save_game(&self.gs, &self.save_path);
                 last_save = Instant::now();
             }
+            // Размер терминала может измениться в любой момент: спрашиваем
+            // консоль раз в четверть секунды, а рисуем только при изменении
+            // или когда что-то произошло — иначе кадр устаревает.
+            if last_size_check.elapsed().as_millis() >= 250 {
+                last_size_check = Instant::now();
+                if let Some((r, c)) = Terminal::size_live() {
+                    let (r, c) = (r.max(10), c.max(20));
+                    if (r, c) != (rows, cols) {
+                        rows = r;
+                        cols = c;
+                    }
+                }
+            }
+            std::env::set_var("COLUMNS", cols.to_string());
+            std::env::set_var("LINES", rows.to_string());
             self.draw_tui(rows, cols);
             if !self.running {
                 break;
@@ -4056,7 +4174,9 @@ impl App {
 
     /// Пересобрать карту кликабельных меток по текущему кадру.
     fn refresh_hotspots(&mut self) {
-        let text = self.render();
+        // Кадр рисовался под `last_cols`, значит и метки размечаем по нему:
+        // иначе при живом изменении размера окна клик уходит в чужую кнопку.
+        let text = self.render_at(crate::ui::fmt::width_for(self.last_cols));
         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
         let hot = hotspots_for(&self.screen, &lines);
         let rows = self.last_rows.max(6);
@@ -4074,6 +4194,8 @@ impl App {
 
     fn draw_tui(&mut self, rows: usize, cols: usize) {
         self.last_rows = rows;
+        // метки кликов потом считаются по этой же ширине
+        self.last_cols = cols;
         // ширина колонки хроники зависит от терминала: на узком она мешала бы
         self.chronicle_w = if cols >= 130 {
             46
@@ -4082,7 +4204,9 @@ impl App {
         } else {
             0
         };
-        let text = self.render();
+        // ширину берём из фактического размера окна, а не из COLUMNS: между
+        // обновлением переменной и этим кадром размер мог уже измениться
+        let text = self.render_at(crate::ui::fmt::width_for(cols));
         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
         let max = rows.saturating_sub(2).max(6);
         let max_scroll = lines.len().saturating_sub(max);
@@ -4292,10 +4416,16 @@ impl App {
         self.input_mode = false;
         if cmd.is_empty() {
             // Enter подтверждает выбор: в бою — ход, в походе — шаг,
-            // на карте — переход на арену, на арене — бой
+            // на карте — переход на арену, на арене — бой.
+            // Далёкий поход живёт на пустом Enter: там либо «идти по тропе»,
+            // либо начать маршрут из списка — без этого Enter молчал.
             if matches!(
                 self.screen,
-                Screen::Battle | Screen::Expeditions | Screen::World | Screen::Zones
+                Screen::Battle
+                    | Screen::Expeditions
+                    | Screen::World
+                    | Screen::Zones
+                    | Screen::Trek
             ) {
                 self.dispatch("");
             }
@@ -4662,6 +4792,45 @@ fn side_by_side(main: &[String], side: &[String], main_w: usize) -> Vec<String> 
         }
     }
     out
+}
+
+/// Упаковать подсказки в строки по ширине окна.
+///
+/// Подсказки нельзя обрезать: «1 питомцы · … · 8 склад» урезанное до «8 скл…»
+/// не говорит новичку ничего. Разделитель — «·», а очень длинная одиночная
+/// подсказка обрезается уже как крайний случай.
+fn pack_hints(hints: &[&str], width: usize) -> Vec<String> {
+    const SEP: &str = " · ";
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for hint in hints {
+        let hint = hint.trim();
+        if hint.is_empty() {
+            continue;
+        }
+        let extra = if line.is_empty() {
+            crate::ui::fmt::visible_len(hint)
+        } else {
+            crate::ui::fmt::visible_len(SEP) + crate::ui::fmt::visible_len(hint)
+        };
+        if !line.is_empty() && crate::ui::fmt::visible_len(&line) + extra > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push_str(SEP);
+        }
+        line.push_str(hint);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    // Ни одна строка не должна вылезти за кадр — даже если подсказка длиннее.
+    out.into_iter()
+        .map(|l| crate::ui::fmt::truncate_visible(&l, width))
+        .collect()
 }
 
 fn vs_panel(left: &[String], right: &[String], width: usize) -> String {

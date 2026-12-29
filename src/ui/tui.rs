@@ -58,7 +58,6 @@ pub fn supported() -> bool {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 fn stty(args: &[&str]) -> Option<String> {
     let out = Command::new("stty")
         .args(args)
@@ -76,11 +75,50 @@ fn stty(args: &[&str]) -> Option<String> {
 
 #[cfg(unix)]
 fn term_size_from_stty() -> Option<(usize, usize)> {
+    if let Some(size) = unix_size::winsize() {
+        return Some(size);
+    }
+    // запасной путь: терминал без ioctl (редкость, но бывает в эмуляторах)
     let out = stty(&["size"])?;
     let mut parts = out.split_whitespace();
     let rows = parts.next().and_then(|v| v.parse().ok()).unwrap_or(24);
     let cols = parts.next().and_then(|v| v.parse().ok()).unwrap_or(80);
     Some((rows, cols))
+}
+
+/// Размер окна напрямую через `ioctl(TIOCGWINSZ)`.
+///
+/// Через `stty size` нельзя: это запуск отдельного процесса, а размер нужен
+/// каждые четверть секунды. Здесь — один системный вызов.
+#[cfg(unix)]
+mod unix_size {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinSize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: u64 = 0x5413;
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: u64 = 0x4008_7468;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+
+    pub fn winsize() -> Option<(usize, usize)> {
+        let mut ws = WinSize::default();
+        let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) };
+        if rc == 0 && ws.ws_row > 0 && ws.ws_col > 0 {
+            Some((ws.ws_row as usize, ws.ws_col as usize))
+        } else {
+            None
+        }
+    }
 }
 
 // --------------------------------------------------------------- Windows ---
@@ -445,7 +483,15 @@ impl Terminal {
     }
 
     /// Размер терминала (строки, столбцы).
+    ///
+    /// Сначала спрашиваем консоль по-настоящему: переменные окружения мы
+    /// выставляем сами при входе в TUI, поэтому после изменения окна они
+    /// устаревают, и кадр рисуется под старый размер. Окружение — только
+    /// запасной путь для тестов и вывода в файл.
     pub fn size() -> (usize, usize) {
+        if let Some((rows, cols)) = Self::size_live() {
+            return (rows.max(10), cols.max(20));
+        }
         if let Some(rows) = std::env::var("LINES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -454,17 +500,26 @@ impl Terminal {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(80);
-            return (rows.max(10), cols.max(40));
-        }
-        #[cfg(windows)]
-        if let Some((rows, cols)) = win::size() {
-            return (rows.max(10), cols.max(40));
-        }
-        #[cfg(not(windows))]
-        if let Some((rows, cols)) = term_size_from_stty() {
-            return (rows.max(10), cols.max(40));
+            return (rows.max(10), cols.max(20));
         }
         (24, 80)
+    }
+
+    /// Живой размер окна: переспрашивает консоль, без кэша и окружения.
+    pub fn size_live() -> Option<(usize, usize)> {
+        #[cfg(windows)]
+        {
+            if let Some(size) = win::size() {
+                return Some(size);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(size) = term_size_from_stty() {
+                return Some(size);
+            }
+        }
+        None
     }
 }
 
