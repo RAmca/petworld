@@ -28,8 +28,19 @@ fn main() {
     let b = mk(&mut gs, petworld::element::Element::Water, 38, "Волна");
     gs.squads[0].members = vec![a, b];
 
+    // немного истории, чтобы хроника и почта были не пустыми
+    for id in [a, b] {
+        gs.feed_food(id, 0).ok();
+    }
+
     let mut app = App::new(gs, "x.save".into());
     app.autosave = false;
+    // ширина колонки хроники, которую ставит tui-цикл по размеру окна
+    if let Ok(cols) = std::env::var("COLUMNS").and_then(|v| v.parse::<usize>().map_err(|_| std::env::VarError::NotPresent)) {
+        app.chronicle_w = if cols >= 130 { 46 } else if cols >= 104 { 34 } else { 0 };
+    } else {
+        app.chronicle_w = 46;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let names: Vec<&str> = if args.is_empty() {
@@ -57,6 +68,9 @@ fn main() {
             "storage" => Screen::Storage,
             "kitchen" => Screen::Kitchen,
             "deals" => Screen::Deals,
+            "trek" | "trekin" => Screen::Trek,
+            "mail" => Screen::Mail,
+            "chronicle" => Screen::Chronicle,
             "main" => Screen::Main,
             "pets" => Screen::Pets,
             "help" => Screen::Help,
@@ -66,6 +80,20 @@ fn main() {
             }
         };
         app.screen = screen;
+        if name == "trekin" {
+            use petworld::trek::GearKind;
+            for g in GearKind::ALL {
+                app.gs.kit.add(g, 4);
+            }
+            let now = petworld::time::now_secs();
+            let route = petworld::trek::ROUTES
+                .iter()
+                .position(|r| r.id == "quarry_way")
+                .unwrap();
+            app.gs.start_trek(route, now).unwrap();
+            let id = app.gs.treks[0].id;
+            app.gs.trek_step(id, 0, now).ok();
+        }
         println!("===== {name} =====\n{}", app.render());
     }
 }

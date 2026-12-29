@@ -919,8 +919,10 @@ impl Pet {
         self.care.hydration -= 9.0 * rest * hours;
         self.care.joy -= 5.5 * (1.0 - toy_bonus.clamp(0.0, 0.6)) * hours;
         self.care.hygiene -= 4.0 * hours;
+        // сон восстанавливает бодрость втрое быстрее, чем раньше:
+        // питомец не должен просыпаться уставшим
         self.care.vigor += if self.asleep {
-            14.0 * hours
+            42.0 * hours
         } else {
             -3.0 * hours
         };

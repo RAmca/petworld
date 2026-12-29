@@ -21,6 +21,7 @@ use crate::save::save_game;
 use crate::time::{fmt_len, now_secs};
 use crate::ui::art;
 use crate::ui::fmt::{
+    LAVENDER,
     bar, bold, c, center, dim, frame, pad_left, pad_right, plural, split_line, strip_ansi,
     truncate_visible, wrap, BLUE, CYAN, DARKGRAY, GOLD, GRAY, GREEN, MAGENTA, ORANGE, PINK, RED,
     WHITE, YELLOW,
@@ -41,6 +42,8 @@ pub enum Screen {
     World,
     Zones,
     Expeditions,
+    /// Далёкий поход: дорога с развилками и снаряжением.
+    Trek,
     Battle,
     /// Хозяйство: склад → кухня → инкубатор.
     Home,
@@ -52,6 +55,9 @@ pub enum Screen {
     Shop,
     Altar,
     Branch(u64),
+    /// Почта и хроника.
+    Mail,
+    Chronicle,
     Help,
 }
 
@@ -62,9 +68,12 @@ impl Screen {
             Screen::Main | Screen::Help => Section::None,
             Screen::Pets | Screen::PetDetail(_) | Screen::Feed(_) => Section::Pets,
             Screen::Squad => Section::Squad,
-            Screen::World | Screen::Zones | Screen::Expeditions | Screen::Battle => Section::World,
+            Screen::World | Screen::Zones | Screen::Expeditions | Screen::Trek | Screen::Battle => {
+                Section::World
+            }
             Screen::Home | Screen::Storage | Screen::Kitchen | Screen::Incubator => Section::Home,
             Screen::Deals | Screen::Shop | Screen::Altar | Screen::Branch(_) => Section::Deals,
+            Screen::Mail | Screen::Chronicle => Section::Post,
         }
     }
 
@@ -74,9 +83,10 @@ impl Screen {
             Section::None => &[],
             Section::Pets => &[Tab::Roster, Tab::Squad],
             Section::Squad => &[Tab::Roster, Tab::Squad],
-            Section::World => &[Tab::Map, Tab::Arena, Tab::Trips],
+            Section::World => &[Tab::Map, Tab::Arena, Tab::Trips, Tab::Trek],
             Section::Home => &[Tab::Stock, Tab::Kitchen, Tab::Nursery],
             Section::Deals => &[Tab::Market, Tab::Altar],
+            Section::Post => &[Tab::Letters, Tab::Chronicle],
         }
     }
 
@@ -88,12 +98,15 @@ impl Screen {
             Screen::World => Tab::Map,
             Screen::Zones => Tab::Arena,
             Screen::Expeditions => Tab::Trips,
+            Screen::Trek => Tab::Trek,
             Screen::Battle => Tab::Arena,
             Screen::Home | Screen::Storage => Tab::Stock,
             Screen::Kitchen => Tab::Kitchen,
             Screen::Incubator => Tab::Nursery,
             Screen::Deals | Screen::Shop => Tab::Market,
             Screen::Altar | Screen::Branch(_) => Tab::Altar,
+            Screen::Mail => Tab::Letters,
+            Screen::Chronicle => Tab::Chronicle,
             _ => Tab::Roster,
         }
     }
@@ -106,11 +119,14 @@ impl Screen {
             Tab::Map => Screen::World,
             Tab::Arena => Screen::Zones,
             Tab::Trips => Screen::Expeditions,
+            Tab::Trek => Screen::Trek,
             Tab::Stock => Screen::Storage,
             Tab::Kitchen => Screen::Kitchen,
             Tab::Nursery => Screen::Incubator,
             Tab::Market => Screen::Shop,
             Tab::Altar => Screen::Altar,
+            Tab::Letters => Screen::Mail,
+            Tab::Chronicle => Screen::Chronicle,
         }
     }
 }
@@ -123,6 +139,7 @@ pub enum Section {
     World,
     Home,
     Deals,
+    Post,
 }
 
 impl Section {
@@ -134,6 +151,7 @@ impl Section {
             Section::World => "Мир",
             Section::Home => "Хозяйство",
             Section::Deals => "Дела",
+            Section::Post => "Почта",
         }
     }
 }
@@ -150,6 +168,9 @@ pub enum Tab {
     Nursery,
     Market,
     Altar,
+    Trek,
+    Letters,
+    Chronicle,
 }
 
 impl Tab {
@@ -165,6 +186,9 @@ impl Tab {
             Tab::Nursery => "Инкубатор",
             Tab::Market => "Рынок",
             Tab::Altar => "Алтарь",
+            Tab::Trek => "Далёкий",
+            Tab::Letters => "Письма",
+            Tab::Chronicle => "Хроника",
         }
     }
 }
@@ -226,6 +250,14 @@ pub struct App {
     pub trip_route: usize,
     pub trip_dur: usize,
     pub trip_members: Vec<u64>,
+    /// Сколько колонок занимает окошко хроники сбоку (0 — окна нет).
+    pub chronicle_w: usize,
+    /// Курсор по маршрутам далёких походов.
+    pub trek_cursor: usize,
+    /// Какое письмо открыто в почте (None — список).
+    pub mail_open: Option<u64>,
+    /// Курсор выбора варианта ответа на письмо.
+    pub mail_reply: usize,
 }
 
 /// Три шага сборки похода. Экран ведёт по ним по очереди, чтобы новичку
@@ -272,6 +304,10 @@ impl App {
             last_rows: 24,
             help_from: None,
             pet_cursor: 0,
+            chronicle_w: 0,
+            trek_cursor: 0,
+            mail_open: None,
+            mail_reply: 0,
             trip_step: TripStep::Route,
             trip_route: 0,
             trip_dur: 1,
@@ -337,6 +373,16 @@ impl App {
             out.push(tabs);
         }
         out.extend(self.event_banner(width));
+        // Окошко хроники справа на всю высоту: показываем его только там,
+        // где есть свободное место — на узком терминале оно мешало бы работе.
+        let side = self.chronicle_w > 0
+            && width >= self.chronicle_w + 74
+            && !matches!(self.screen, Screen::Battle | Screen::Help);
+        let main_w = if side {
+            width.saturating_sub(self.chronicle_w + 1)
+        } else {
+            width
+        };
         // строка-компас: на любом экране видно, что делать дальше
         if !matches!(self.screen, Screen::Main | Screen::Battle | Screen::Help) {
             out.push(truncate_visible(
@@ -344,7 +390,12 @@ impl App {
                 width,
             ));
         }
-        out.extend(self.body(width));
+        let mut body = self.body(main_w);
+        if side {
+            let col = self.chronicle_column(self.chronicle_w, body.len().max(12));
+            body = side_by_side(&body, &col, main_w);
+        }
+        out.extend(body);
         if let Some((msg, is_err)) = &self.message {
             out.push(String::new());
             let prefix = if *is_err { "✖ " } else { "✔ " };
@@ -429,8 +480,8 @@ impl App {
     fn footer(&self, width: usize) -> String {
         let hints: Vec<&str> = match &self.screen {
             Screen::Main => vec![
-                "1 питомцы · 2 отряд · 3 мир · 4 походы · 5 рынок · 6 хозяйство · 7 алтарь",
-                "Esc — назад с любого экрана · стрелки ← → — подвкладки · 9 помощь · q выход",
+                "1 питомцы · 2 отряд · 3 мир · 4 походы · 5 рынок · 6 хозяйство · 7 алтарь · 8 склад",
+                "p почта · h хроника · ← → подвкладки · 9 помощь · q выход",
             ],
             Screen::Pets => vec!["цифры 1-9 — выбрать · ← → подвкладки · Esc назад"],
             Screen::PetDetail(_) => vec![
@@ -476,6 +527,21 @@ impl App {
             Screen::Incubator => vec!["1-9 вылупить · u ускорить · ← → подвкладки · Esc назад"],
             Screen::Shop => vec!["1-9 купить · h часовые · d дневные · s продажа · Esc назад"],
             Screen::Deals => vec!["1 рынок · 2 алтарь · ← → подвкладки · Esc назад"],
+            Screen::Trek => {
+                if self.gs.treks.is_empty() {
+                    vec!["↑ ↓ маршрут · Enter или цифра — в путь · ← → подвкладки · Esc назад"]
+                } else {
+                    vec!["1-3 выбор тропы · Enter — дальше · x — сойти с дороги · Esc назад"]
+                }
+            }
+            Screen::Mail => {
+                if self.mail_open.is_some() {
+                    vec!["1-3 ответ · d выбросить разобранные · Esc к списку"]
+                } else {
+                    vec!["1-9 открыть письмо · d выбросить разобранные · ← → подвкладки · Esc назад"]
+                }
+            }
+            Screen::Chronicle => vec!["↑ ↓ прокрутка · ← → подвкладки · Esc назад"],
             Screen::Feed(_) => vec!["цифра — покормить · Esc назад"],
             Screen::Altar => vec!["b A B — скрестить · r ритуал · цифры — выбрать · Esc назад"],
             Screen::Branch(_) => vec!["1-3 выбрать стихию · Esc отмена"],
@@ -508,7 +574,54 @@ impl App {
             Screen::Branch(id) => self.view_branch(*id, width),
             Screen::Help => self.view_help(width),
             Screen::Deals => self.view_deals(width),
+            Screen::Trek => self.view_trek(width),
+            Screen::Mail => self.view_mail(width),
+            Screen::Chronicle => self.view_chronicle(width),
         }
+    }
+
+    /// Окошко хроники: чат-лента на всю высоту справа.
+    fn chronicle_column(&self, width: usize, rows: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let entries = self.gs.chronicle.recent(crate::chronicle::MAX_LINES);
+        let mut lines: Vec<String> = Vec::new();
+        // самые свежие — снизу, как в чате
+        for e in entries {
+            let head = match &e.pet {
+                Some(p) => {
+                    let mark = c(e.kind.mark(), e.kind.color());
+                    format!("{} {}", mark, c(p.as_str(), WHITE))
+                }
+                None => c(e.kind.mark(), e.kind.color()),
+            };
+            lines.push(head);
+            let body = format!(" {}", e.text);
+            for l in wrap(&body, width.saturating_sub(4), " ") {
+                lines.push(dim(l));
+            }
+            if let Some(tail) = e.tail.or_else(|| crate::chronicle::mood_tail(e.mood)) {
+                lines.push(dim(format!("  ({})", tail)));
+            }
+        }
+        if lines.is_empty() {
+            out.push(c("Тишина.", DARKGRAY));
+            out.push(String::new());
+            for l in wrap(
+                "Здесь появятся новости отряда: находки, погода, реакции питомцев.",
+                width.saturating_sub(4),
+                "",
+            ) {
+                out.push(dim(l));
+            }
+        } else {
+            let take = rows.saturating_sub(4).max(4);
+            let start = lines.len().saturating_sub(take);
+            out.extend(lines[start..].iter().cloned());
+        }
+        while out.len() < rows.saturating_sub(2).max(4) {
+            out.push(String::new());
+        }
+        frame("Хроника", &out, width, LAVENDER)
     }
 
     // ----------------------------------------------------------- экраны ---
@@ -1952,6 +2065,258 @@ impl App {
 
     /// Хозяйство одним экраном: сводка по складу, короткие подсказки,
     /// куда идти дальше. Подвкладки переключаются стрелками.
+    /// Далёкий поход: дорога с этапами, снаряжение и итог.
+    fn view_trek(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let mut out = Vec::new();
+
+        // ---------- идущий поход ----------
+        if let Some(trek) = gs.treks.first() {
+            let route = trek.route_def();
+            out.push(section(
+                &format!("{} · этап {} из {}", route.name, trek.stage + 1, trek.total),
+                width,
+            ));
+            let head = format!(
+                "{} {}  {} {}",
+                c(route.trail.mark(), route.trail.color()),
+                c(route.trail.name(), route.trail.color()),
+                dim("пройдено"),
+                bar(trek.progress(), 1.0, 16, LAVENDER)
+            );
+            out.push(head);
+            out.push(String::new());
+
+            // последние строки пути — как дневник
+            if !trek.log.is_empty() {
+                let start = trek.log.len().saturating_sub(4);
+                for line in &trek.log[start..] {
+                    for l in wrap(line, width.saturating_sub(2), "  ") {
+                        out.push(dim(l));
+                    }
+                }
+                out.push(String::new());
+            }
+
+            if trek.finished {
+                out.push(c("Путь пройден — заберите добычу.", GREEN));
+                out.push(c("Enter — завершить поход.", GRAY));
+            } else {
+                out.push(c("Куда идти дальше?", WHITE));
+                for (i, pick) in trek.options.iter().enumerate() {
+                    let locked = matches!(pick.needs, Some(g) if !gs.kit.has(g));
+                    let label = format!("{}. {}", i + 1, pick.label);
+                    let color = if locked { DARKGRAY } else { CYAN };
+                    let mut line = format!(
+                        "{} {}",
+                        c(label, color),
+                        dim(&format!("— {}", pick.hint))
+                    );
+                    if let Some(g) = pick.needs {
+                        let tag = format!(" {} {}", g.glyph(), g.name());
+                        line.push_str(&c(tag, if gs.kit.has(g) { GREEN } else { RED }));
+                        if !gs.kit.has(g) {
+                            line.push_str(&c(" — нужно взять с собой", RED));
+                        }
+                    }
+                    out.push(line);
+                }
+            }
+            out.push(String::new());
+            out.push(section("Сумка", width));
+            let mut gear_line = Vec::new();
+            for g in crate::trek::GearKind::ALL {
+                if gs.kit.has(g) {
+                    gear_line.push(c(
+                        format!("{} {}×{}", g.glyph(), g.name(), gs.kit.count(g)),
+                        g.color(),
+                    ));
+                }
+            }
+            if gear_line.is_empty() {
+                out.push(dim("Сумка пуста — ищите снаряжение в пути."));
+            } else {
+                out.push(gear_line.join("  "));
+            }
+            out.push(String::new());
+            out.push(c("x — сойти с дороги (добыча останется)", DARKGRAY));
+            return out;
+        }
+
+        // ---------- выбор маршрута ----------
+        out.push(section("Далёкие походы", width));
+        out.push(dim(
+            "Дорога длиной в 10–15 этапов: на каждом — развилка, находки и редкие встречи.",
+        ));
+        out.push(String::new());
+        let avg = gs.squad_avg_level();
+        for (i, route) in crate::trek::ROUTES.iter().enumerate() {
+            let status = gs.route_status(i);
+            let ready = status.is_ok();
+            let selected = i == self.trek_cursor;
+            let cursor = if selected { "▸" } else { " " };
+            let mark = c(
+                format!("{}{:2}", cursor, i + 1),
+                if ready { GREEN } else { DARKGRAY },
+            );
+            let name = c(route.name, if ready { route.trail.color() } else { DARKGRAY });
+            let meta = dim(format!(
+                "{} · {}-{} ур. · {} эт.",
+                route.trail.name(),
+                route.min_level,
+                route.min_level + 12,
+                route.stages
+            ));
+            out.push(format!("{} {}  {}", mark, pad_right(&name, 26), meta));
+            if selected {
+                for l in wrap(route.desc, width.saturating_sub(6), "     ") {
+                    out.push(dim(l));
+                }
+                let need = format!("{} {}", route.needs.glyph(), route.needs.name());
+                let need_line = if gs.kit.has(route.needs) {
+                    c(format!("     нужно в сумке: {}", need), GREEN)
+                } else {
+                    c(format!("     нужно в сумке: {} — его нет", need), RED)
+                };
+                out.push(need_line);
+                if let Err(e) = status {
+                    out.push(c(format!("     закрыто: {}", e), YELLOW));
+                }
+            }
+        }
+        out.push(String::new());
+        out.push(format!(
+            "{} {}",
+            dim("Средний уровень отряда:"),
+            c(format!("{:.0}", avg), WHITE)
+        ));
+        out.push(String::new());
+        out.push(c(
+            "↑ ↓ выбрать · Enter или цифра — отправиться · в пути: 1-3 выбор тропы",
+            GRAY,
+        ));
+        out
+    }
+
+    /// Почта соседей: список писем или открытое письмо.
+    fn view_mail(&self, width: usize) -> Vec<String> {
+        let gs = &self.gs;
+        let now = now_secs();
+        let mut out = Vec::new();
+        if let Some(id) = self.mail_open {
+            let Some(letter) = gs.mail.iter().find(|l| l.id == id) else {
+                out.push(c("Письмо уже разобрано.", DARKGRAY));
+                return out;
+            };
+            out.push(section(&letter.title(), width));
+            out.push(format!(
+                "{} {}  {}",
+                c(letter.from(), WHITE),
+                dim(format!("· {}", letter.kind.name())),
+                dim(format!("· {}", fmt_len(now.saturating_sub(letter.created))))
+            ));
+            out.push(String::new());
+            for l in wrap(&letter.body(), width.saturating_sub(2), "  ") {
+                out.push(l);
+            }
+            out.push(String::new());
+            if letter.answered.is_some() {
+                out.push(c("Вы уже ответили на это письмо.", GREEN));
+            } else {
+                out.push(c("Как ответить?", WHITE));
+                for (i, opt) in letter.options().iter().enumerate() {
+                    let picked = i == self.mail_reply;
+                    let mark = if picked { "▸" } else { " " };
+                    out.push(format!(
+                        "{}{} {}",
+                        mark,
+                        c(format!("{}", i + 1), CYAN),
+                        opt.label
+                    ));
+                }
+            }
+            out.push(String::new());
+            out.push(c("Esc — к списку писем · d — выбросить разобранные", GRAY));
+            return out;
+        }
+
+        out.push(section("Почта", width));
+        out.push(dim("Соседи пишут один-три раза в день. Пока не прочитано два письма, новых не будет."));
+        out.push(String::new());
+        if gs.mail.is_empty() {
+            out.push(dim("Почтовый ящик пуст."));
+            let left = gs.next_letter_at.saturating_sub(now);
+            if left > 0 {
+                out.push(dim(format!("Следующее письмо примерно через {}.", fmt_len(left))));
+            }
+        } else {
+            for (i, letter) in gs.mail.iter().enumerate() {
+                let unread = if letter.read { " " } else { "●" };
+                let answered = if letter.answered.is_some() { "✔" } else { " " };
+                out.push(format!(
+                    "{} [{}] {} {} {}",
+                    c(unread, if letter.read { DARKGRAY } else { GOLD }),
+                    c(format!("{}", i + 1), CYAN),
+                    c(letter.title(), letter.kind.color()),
+                    dim(format!("· {}", letter.from())),
+                    c(answered, GREEN)
+                ));
+                if !letter.read {
+                    let brief = letter.body();
+                    let brief = brief.lines().next().unwrap_or("");
+                    for l in wrap(brief, width.saturating_sub(6), "     ") {
+                        out.push(dim(l));
+                    }
+                }
+            }
+        }
+        if !gs.debts.is_empty() {
+            out.push(String::new());
+            out.push(section("Долги", width));
+            for (due, res, n) in &gs.debts {
+                let left = due.saturating_sub(now);
+                let line = if left > 0 {
+                    format!("{} {} — вернут через {}", res.name(), n, fmt_len(left))
+                } else {
+                    format!("{} {} — срок вышел", res.name(), n)
+                };
+                out.push(format!("  {}", c(line, YELLOW)));
+            }
+        }
+        out.push(String::new());
+        out.push(c("1-9 открыть письмо · d выбросить разобранные · Esc назад", GRAY));
+        out
+    }
+
+    /// Хроника отдельным экраном: не у всех есть широкий терминал.
+    fn view_chronicle(&self, width: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let entries = self.gs.chronicle.recent(crate::chronicle::MAX_LINES);
+        if entries.is_empty() {
+            out.push(section("Хроника", width));
+            out.push(dim("Пока тихо."));
+            return out;
+        }
+        for e in entries.iter().rev() {
+            let who = match &e.pet {
+                Some(p) => format!("{} {}", c(e.kind.mark(), e.kind.color()), c(p.as_str(), WHITE)),
+                None => c(e.kind.mark(), e.kind.color()),
+            };
+            out.push(format!(
+                "{} {}",
+                who,
+                dim(crate::time::fmt_clock(e.at))
+            ));
+            for l in wrap(&format!(" {}", e.text), width.saturating_sub(3), "  ") {
+                out.push(l);
+            }
+            if let Some(tail) = e.tail.or_else(|| crate::chronicle::mood_tail(e.mood)) {
+                out.push(dim(format!("   ({})", tail)));
+            }
+        }
+        out
+    }
+
     fn view_home(&self, width: usize) -> Vec<String> {
         let gs = &self.gs;
         let mut out = Vec::new();
@@ -2350,6 +2715,9 @@ impl App {
             Screen::Feed(id) => self.handle_feed(id, cmd, &tokens),
             Screen::Altar => self.handle_altar(cmd, &tokens),
             Screen::Branch(id) => self.handle_branch(id, cmd, &tokens),
+            Screen::Trek => self.handle_trek(cmd, &tokens),
+            Screen::Mail => self.handle_mail(cmd, &tokens),
+            Screen::Chronicle => {}
             Screen::Battle => {}
             Screen::Help => self.back(),
         }
@@ -2393,6 +2761,14 @@ impl App {
             Screen::Expeditions => Screen::World,
             Screen::Storage | Screen::Kitchen | Screen::Incubator => Screen::Home,
             Screen::Shop | Screen::Altar => Screen::Home,
+            Screen::Trek => Screen::Expeditions,
+            Screen::Mail => {
+                if self.mail_open.take().is_some() {
+                    return;
+                }
+                Screen::Main
+            }
+            Screen::Chronicle => Screen::Main,
             Screen::Help => self.help_from.clone().unwrap_or(Screen::Main),
             Screen::World | Screen::Home | Screen::Deals => Screen::Main,
         };
@@ -2442,6 +2818,11 @@ impl App {
             "6" => self.screen = Screen::Home,
             "7" => self.screen = Screen::Altar,
             "8" => self.screen = Screen::Storage,
+            "p" => {
+                self.mail_open = None;
+                self.screen = Screen::Mail;
+            }
+            "h" => self.screen = Screen::Chronicle,
             "9" => self.screen = Screen::Help,
             "b" | "" => {}
             _ => self.err("Неизвестная команда. Нажмите 9 для помощи.".to_string()),
@@ -2710,6 +3091,113 @@ impl App {
     }
 
     /// Хозяйство: выбор подвкладки цифрами.
+    fn handle_trek(&mut self, cmd: &str, _tokens: &[String]) {
+        let now = now_secs();
+        // в пути: выбираем тропу
+        if let Some(trek) = self.gs.treks.first() {
+            let trek_id = trek.id;
+            let finished = trek.finished;
+            if cmd == "x" {
+                let r = self.gs.cancel_trek(trek_id);
+                self.report(r);
+                return;
+            }
+            if finished {
+                if cmd.is_empty() || cmd == "enter" || cmd == "d" {
+                    let r = self.gs.finish_trek(trek_id, now);
+                    self.report(r);
+                }
+                return;
+            }
+            let pick = if cmd.is_empty() {
+                None
+            } else {
+                cmd.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+            };
+            match pick {
+                Some(choice) => {
+                    let r = self.gs.trek_step(trek_id, choice, now);
+                    match r {
+                        Ok(msg) => {
+                            self.message = Some((msg, false));
+                            self.flash = 2;
+                        }
+                        Err(e) => self.err(e),
+                    }
+                }
+                None => self.err("Выберите тропу: 1, 2 или 3.".to_string()),
+            }
+            return;
+        }
+        // вне похода: выбор маршрута
+        let total = crate::trek::ROUTES.len();
+        match cmd {
+            "up" | "k" => self.trek_cursor = self.trek_cursor.saturating_sub(1),
+            "down" | "j" => self.trek_cursor = (self.trek_cursor + 1).min(total - 1),
+            "" => {
+                let r = self.gs.start_trek(self.trek_cursor, now);
+                self.report(r);
+            }
+            _ => {
+                if let Ok(n) = cmd.parse::<usize>() {
+                    if n >= 1 && n <= total {
+                        self.trek_cursor = n - 1;
+                        let r = self.gs.start_trek(self.trek_cursor, now);
+                        self.report(r);
+                    } else {
+                        self.err("Нет такого маршрута.".to_string());
+                    }
+                } else {
+                    self.err("Выберите маршрут цифрой или Enter.".to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_mail(&mut self, cmd: &str, _tokens: &[String]) {
+        let now = now_secs();
+        if let Some(id) = self.mail_open {
+            match cmd {
+                "d" => {
+                    let n = self.gs.clear_answered_mail();
+                    self.mail_open = None;
+                    self.message = Some((format!("Разобрано писем: {}.", n), false));
+                }
+                "" => {}
+                _ => {
+                    if let Ok(n) = cmd.parse::<usize>() {
+                        let r = self.gs.answer_letter(id, n.saturating_sub(1), now);
+                        self.report(r);
+                    } else {
+                        self.err("Ответьте цифрой 1, 2 или 3.".to_string());
+                    }
+                }
+            }
+            return;
+        }
+        match cmd {
+            "d" => {
+                let n = self.gs.clear_answered_mail();
+                self.message = Some((format!("Разобрано писем: {}.", n), false));
+            }
+            "" => {}
+            _ => {
+                if let Ok(n) = cmd.parse::<usize>() {
+                    if let Some(letter) = self.gs.mail.get(n.saturating_sub(1)) {
+                        let id = letter.id;
+                        self.gs.read_letter(id);
+                        self.mail_open = Some(id);
+                        self.mail_reply = 0;
+                    } else {
+                        self.err("Нет письма с таким номером.".to_string());
+                    }
+                } else {
+                    self.err("Введите номер письма.".to_string());
+                }
+            }
+        }
+    }
+
     fn handle_home(&mut self, cmd: &str, _tokens: &[String]) {
         match cmd {
             "1" | "w" => self.screen = Screen::Storage,
@@ -2729,11 +3217,47 @@ impl App {
             }
         }
         if cmd == "c" {
+            // без номера не ругаемся, а готовим первое доступное блюдо —
+            // так кнопка «готовить» не упирается в «нет такого рецепта»
             let n = tokens
                 .get(1)
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            self.cook(n);
+                .and_then(|v| v.parse::<usize>().ok());
+            match n {
+                Some(n) => self.cook(n),
+                None => self.cook_first_ready(),
+            }
+        }
+    }
+
+    /// Приготовить первое блюдо, на которое хватает продуктов.
+    fn cook_first_ready(&mut self) {
+        let ready = (0..DISHES.len()).find(|i| self.gs.can_cook(*i));
+        match ready {
+            Some(idx) => {
+                let r = self.gs.cook(idx);
+                self.report(r);
+            }
+            None => {
+                // подсказываем ближайший рецепт: чего не хватает — видно сразу
+                let closest = (0..DISHES.len())
+                    .map(|i| (i, self.gs.dish_ready(i)))
+                    .filter(|(_, r)| *r != crate::data::food::DishReady::Missing)
+                    .min_by_key(|(i, _)| self.gs.dish_missing(*i).len());
+                match closest {
+                    Some((idx, _)) => {
+                        let name = DISHES[idx].name;
+                        let missing = self.gs.dish_missing(idx).join(", ");
+                        self.err(format!(
+                            "Ни на одно блюдо не хватает продуктов. Ближе всего «{}»: нужно {}.",
+                            name, missing
+                        ))
+                    }
+                    None => self.err(
+                        "Продуктов нет совсем. Принесите их из далёкого похода."
+                            .to_string(),
+                    ),
+                }
+            }
         }
     }
 
@@ -3254,35 +3778,36 @@ impl App {
         }
         out.push(String::new());
         for (i, dish) in DISHES.iter().enumerate() {
-            let can = gs.can_cook(i);
+            let ready = gs.dish_ready(i);
             let stock = gs.player.inventory.dish_count(i);
-            let mut parts: Vec<(FoodCategory, u32)> = Vec::new();
-            for cat in dish.requires {
-                match parts.iter_mut().find(|(c, _)| c == cat) {
-                    Some((_, n)) => *n += 1,
-                    None => parts.push((*cat, 1)),
-                }
-            }
-            let req: Vec<String> = parts
-                .iter()
-                .map(|(c, n)| format!("{}×{}", c.name(), n))
+            // светофор: зелёный — всё есть, жёлтый — часть, красный — ничего
+            let tone = ready.color();
+            let req: Vec<String> = crate::data::food::dish_requirements(dish)
+                .into_iter()
+                .map(|(idx, need)| {
+                    let have = gs.player.inventory.food_count(idx);
+                    let name = crate::data::FOODS
+                        .get(idx)
+                        .map(|f| f.name)
+                        .unwrap_or("?");
+                    if have >= need {
+                        c(format!("{}×{}", name, need), tone)
+                    } else {
+                        // недостачу видно прямо в рецепте
+                        c(format!("{}×{} (есть {})", name, need, have), RED)
+                    }
+                })
                 .collect();
-            let label = c(format!("[c{}]", i + 1), if can { GREEN } else { DARKGRAY });
-            let name = pad_right(
-                &c(dish.name, if can { WHITE } else { DARKGRAY }),
-                22,
-            );
+            let label = c(format!("[c{}]", i + 1), inner_tone(ready));
+            let name = c(format!("{} {}", ready.mark(), dish.name), tone);
             let stock_note = if stock > 0 {
-                c(format!(" ×{}", stock), GREEN)
+                c(format!("  в запасе ×{}", stock), GREEN)
             } else {
                 String::new()
             };
-            out.push(format!(
-                "{} {} {}{}",
-                label,
-                name,
-                dim(req.join(" + ")),
-                stock_note
+            out.push(truncate_visible(
+                &format!("{} {}  {}{}", label, pad_right(&name, 24), req.join(&dim(" + ")), stock_note),
+                width,
             ));
             out.push(format!(
                 "      {}",
@@ -3293,7 +3818,15 @@ impl App {
             ));
         }
         out.push(String::new());
-        out.push(dim("Метки серые — не хватает продуктов. За продуктами идите в поход."));
+        out.push(format!(
+            "{} {}   {} {}   {} {}",
+            c("●", "\x1b[38;5;114m"),
+            dim("всё есть"),
+            c("◐", "\x1b[38;5;221m"),
+            dim("часть есть"),
+            c("○", RED),
+            dim("продуктов нет")
+        ));
         out
     }
 
@@ -3449,6 +3982,12 @@ impl App {
                 app.screen = Screen::Branch(pet.id);
                 frames.push(("Светлая ветка".to_string(), app.render()));
             }
+            app.screen = Screen::Trek;
+            frames.push(("Далёкий поход".to_string(), app.render()));
+            app.screen = Screen::Mail;
+            frames.push(("Почта".to_string(), app.render()));
+            app.screen = Screen::Chronicle;
+            frames.push(("Хроника".to_string(), app.render()));
         }
         frames
     }
@@ -3534,8 +4073,15 @@ impl App {
     }
 
     fn draw_tui(&mut self, rows: usize, cols: usize) {
-        let _ = cols;
         self.last_rows = rows;
+        // ширина колонки хроники зависит от терминала: на узком она мешала бы
+        self.chronicle_w = if cols >= 130 {
+            46
+        } else if cols >= 104 {
+            34
+        } else {
+            0
+        };
         let text = self.render();
         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
         let max = rows.saturating_sub(2).max(6);
@@ -3716,7 +4262,7 @@ impl App {
 
     fn is_instant(&self, ch: char) -> bool {
         match &self.screen {
-            Screen::Main => "qb?".contains(ch),
+            Screen::Main => "qb?ph".contains(ch),
             Screen::Pets => "b?".contains(ch),
             Screen::PetDetail(_) => "fwptmscegzb".contains(ch),
             Screen::Squad => "bac".contains(ch),
@@ -3733,6 +4279,9 @@ impl App {
             Screen::Feed(_) => "b".contains(ch),
             Screen::Altar => "bre".contains(ch),
             Screen::Branch(_) => "b".contains(ch),
+            Screen::Trek => "bx".contains(ch) || ch.is_ascii_digit(),
+            Screen::Mail => "bd".contains(ch) || ch.is_ascii_digit(),
+            Screen::Chronicle => "b".contains(ch),
             Screen::Help => "b".contains(ch),
         }
     }
@@ -4097,7 +4646,24 @@ impl App {
     }
 }
 
-/// Две колонки — арт героя и иконка врага — разнесённые по краям кадра.
+/// Две колонки: основная часть и узкое окошко справа.
+/// Блоки могут быть разной высоты — правый добивается пустыми строками.
+fn side_by_side(main: &[String], side: &[String], main_w: usize) -> Vec<String> {
+    let n = main.len().max(side.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let l = main.get(i).cloned().unwrap_or_default();
+        let r = side.get(i).cloned().unwrap_or_default();
+        if r.is_empty() {
+            out.push(l);
+        } else {
+            let pad = main_w.saturating_sub(crate::ui::fmt::visible_len(&l));
+            out.push(format!("{}{} {}", l, " ".repeat(pad), r));
+        }
+    }
+    out
+}
+
 fn vs_panel(left: &[String], right: &[String], width: usize) -> String {
     let lw = left
         .iter()
@@ -4150,6 +4716,11 @@ fn columns(left: &[String], right: &[String], left_width: usize) -> Vec<String> 
 }
 
 /// Короткая метка моба для списка земель: силуэт по имени.
+/// Цвет метки рецепта: зелёный/жёлтый/красный, но чуть темнее для скобок.
+fn inner_tone(ready: crate::data::food::DishReady) -> &'static str {
+    ready.color()
+}
+
 fn enemy_mark(mob: &crate::data::zones::Mob) -> &'static str {
     crate::ui::enemies::Shape::for_mob(mob.name, mob.element).mark()
 }

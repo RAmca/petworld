@@ -449,6 +449,28 @@ pub static ARTIFACTS: &[Artifact] = &[
         spd: 12.0,
         crit: 6.0,
     },
+    Artifact {
+        id: "road_lantern",
+        name: "Дорожный Фонарь",
+        desc: "Жестяной фонарь со стеклом: в любой тьме виден путь.",
+        price: 2_450,
+        atk: 1.0,
+        def: 3.0,
+        hp: 6.0,
+        spd: 11.0,
+        crit: 2.0,
+    },
+    Artifact {
+        id: "coil_of_rope",
+        name: "Смолёный Канат",
+        desc: "Найден в карьере. Держит на любом спуске.",
+        price: 1_950,
+        atk: 0.0,
+        def: 7.0,
+        hp: 11.0,
+        spd: 0.0,
+        crit: 1.0,
+    },
 ];
 
 pub fn artifact(id: &str) -> Option<&'static Artifact> {

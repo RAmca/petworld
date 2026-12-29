@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use crate::battle::{Battle, BattleKind, Outcome};
+use crate::chronicle::{Chronicle, Kind as NoteKind};
 use crate::data::food::{FoodCategory, FOODS};
 use crate::data::items::{
     egg_price, Potion, PotionEffect, Resource, EXPEDITIONS, EXPEDITION_DURATIONS,
@@ -20,10 +21,12 @@ use crate::events::{
 };
 use crate::expedition::Expedition;
 use crate::inventory::Inventory;
+use crate::letters::Letter;
 use crate::pet::{exp_needed, Pet, MAX_STAGE};
 use crate::rng::Rng;
 use crate::shop::{OfferKind, Shop};
 use crate::time::now_secs;
+use crate::trek::{Gear, Trek};
 
 pub const MAX_PETS: usize = 24;
 pub const MAX_EGGS: usize = 3;
@@ -93,6 +96,23 @@ pub struct GameState {
     pub breeding_ready_at: u64,
     pub ritual_ready_at: u64,
     pub bred_pairs: Vec<PairRecord>,
+    /// Живая лента событий про отряд.
+    pub chronicle: Chronicle,
+    /// Снаряжение для далёких походов.
+    pub kit: Gear,
+    /// Письма соседей.
+    pub mail: Vec<Letter>,
+    pub last_letter_at: u64,
+    pub letter_seed: u64,
+    /// Далёкие походы в пути.
+    pub treks: Vec<Trek>,
+    /// Когда придёт следующее письмо.
+    pub next_letter_at: u64,
+    /// Выданные займы: (срок возврата, ресурс, сколько).
+    pub debts: Vec<(u64, Resource, u32)>,
+    /// Учёт писем за сутки: номер суток и сколько уже пришло.
+    pub letter_day: u64,
+    pub letters_today: u32,
     /// Итог последнего оффлайн-периода, показывается на главном экране.
     pub offline_report: Vec<String>,
 }
@@ -128,6 +148,16 @@ impl GameState {
             breeding_ready_at: 0,
             ritual_ready_at: 0,
             bred_pairs: Vec::new(),
+            chronicle: Chronicle::new(),
+            kit: Gear::starting(),
+            mail: Vec::new(),
+            last_letter_at: now,
+            letter_seed: 0x2545_F491_4F6C_DD1D,
+            treks: Vec::new(),
+            next_letter_at: 0,
+            debts: Vec::new(),
+            letter_day: 0,
+            letters_today: 0,
             offline_report: Vec::new(),
         };
         // стартовое яйцо вылупляется почти сразу — чтобы не ждать 15 минут
@@ -199,6 +229,14 @@ impl GameState {
             .iter()
             .flat_map(|e| e.members.iter().copied())
             .collect()
+    }
+
+    /// Члены активного отряда (в порядке состава).
+    pub fn squad_members(&self) -> Vec<u64> {
+        self.squads
+            .get(self.active_squad)
+            .map(|s| s.members.clone())
+            .unwrap_or_default()
     }
 
     pub fn pet_available(&self, id: u64) -> bool {
@@ -328,6 +366,13 @@ impl GameState {
             }
         }
 
+        for line in self.settle_debts(now) {
+            events.push(line);
+        }
+        for line in self.deliver_letters(now) {
+            events.push(line);
+        }
+
         if self.shop.ensure_fresh(now) {
             events.push("Витрины магазина обновились.".to_string());
         }
@@ -367,7 +412,40 @@ impl GameState {
         for line in &events {
             self.log(line.clone());
         }
+        self.chronicle_weather(now);
         events
+    }
+
+    /// Погода в хронике: питомец из отряда говорит, как ему живётся
+    /// под дождём, в жару или под красной луной.
+    fn chronicle_weather(&mut self, now: u64) {
+        if !self.chronicle.ready(now) {
+            return;
+        }
+        let Some(pet) = self.squad_voice() else {
+            return;
+        };
+        let mood = pet.1;
+        let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+        let pool = if weather.is_some() {
+            crate::chronicle::weather_lines()
+        } else {
+            crate::chronicle::idle_lines()
+        };
+        let line = *self.rng.pick(pool);
+        let tail = crate::chronicle::mood_tail(mood);
+        self.chronicle.say(now, Some(&pet.0), line, NoteKind::World, mood, tail);
+    }
+
+    /// Случайный питомец отряда — (имя, настроение).
+    fn squad_voice(&mut self) -> Option<(String, crate::pet::Mood)> {
+        let ids = self.squad_members();
+        if ids.is_empty() {
+            return None;
+        }
+        let id = ids[self.rng.pick_index(ids.len())];
+        let pet = self.pet(id)?;
+        Some((pet.display_name().to_string(), pet.mood()))
     }
 
     /// Выдать продукты: категории с бонусом выпадают чаще.
@@ -391,6 +469,18 @@ impl GameState {
         pet_id: u64,
         f: impl FnOnce(&mut Pet) -> Result<String, String>,
     ) -> Result<String, String> {
+        self.care_step_tagged(pet_id, "", f)
+    }
+
+    /// То же, что `care_step`, но рассказывает о реакции в хронике.
+    /// `action` — глагол для маленькой ремарки («feed», «pat», «wash»…).
+    fn care_step_tagged(
+        &mut self,
+        pet_id: u64,
+        action: &'static str,
+        f: impl FnOnce(&mut Pet) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let now = now_secs();
         let pet = self
             .pets
             .iter_mut()
@@ -400,8 +490,21 @@ impl GameState {
         pet.care.clamp();
         pet.bond = pet.bond.clamp(0.0, 100.0);
         pet.hate_meter = pet.hate_meter.clamp(0.0, 100.0);
+        let mood = pet.mood();
+        let name = pet.display_name().to_string();
         self.log(msg.clone());
+        if !action.is_empty() && self.is_in_squad(pet_id) {
+            let tail = crate::chronicle::care_line(mood, action);
+            let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+            self.chronicle
+                .say(now, Some(&name), tail, NoteKind::Care, mood, weather);
+        }
         Ok(msg)
+    }
+
+    /// В отряде ли питомец (хроника пишется только про отряд).
+    pub fn is_in_squad(&self, pet_id: u64) -> bool {
+        self.squads.iter().any(|s| s.members.contains(&pet_id))
     }
 
     /// Накормить конкретным продуктом (индекс в FOODS).
@@ -415,7 +518,7 @@ impl GameState {
         let satiety = def.satiety;
         let joy = def.joy;
         let aversion = def.aversion;
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "feed", |p| {
             p.care.satiety += satiety;
             p.care.joy += joy;
             let mut msg = format!("{} ест «{}».", p.display_name(), def.name);
@@ -476,7 +579,7 @@ impl GameState {
         let health = def.health;
         let bond = def.bond;
         let name = def.name;
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "feed", |p| {
             p.care.satiety += satiety;
             p.care.joy += joy;
             p.care.health += health;
@@ -500,47 +603,73 @@ impl GameState {
     /// Приготовить блюдо из продуктов. Нужны продукты всех категорий рецепта.
     /// Хватает ли продуктов на блюдо — для подсветки рецептов на кухне.
     pub fn can_cook(&self, dish_idx: usize) -> bool {
+        self.dish_ready(dish_idx) == crate::data::food::DishReady::Ready
+    }
+
+    /// Насколько блюдо готово: все продукты, часть или ничего.
+    pub fn dish_ready(&self, dish_idx: usize) -> crate::data::food::DishReady {
         let Some(def) = crate::data::DISHES.get(dish_idx) else {
-            return false;
+            return crate::data::food::DishReady::Missing;
         };
-        for cat in def.requires {
-            let needed = def.requires.iter().filter(|c| *c == cat).count() as u32;
-            let available: u32 = FOODS
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.category == *cat)
-                .map(|(i, _)| self.player.inventory.food_count(i))
-                .sum();
-            if available < needed {
-                return false;
+        let req = crate::data::food::dish_requirements(def);
+        if req.is_empty() {
+            return crate::data::food::DishReady::Missing;
+        }
+        let mut have_any = false;
+        let mut have_all = true;
+        for (idx, need) in req {
+            let stock = self.player.inventory.food_count(idx);
+            if stock > 0 {
+                have_any = true;
+            }
+            if stock < need {
+                have_all = false;
             }
         }
-        true
+        if have_all {
+            crate::data::food::DishReady::Ready
+        } else if have_any {
+            crate::data::food::DishReady::Partial
+        } else {
+            crate::data::food::DishReady::Missing
+        }
+    }
+
+    /// Текст «чего не хватает» для кухни.
+    pub fn dish_missing(&self, dish_idx: usize) -> Vec<String> {
+        let Some(def) = crate::data::DISHES.get(dish_idx) else {
+            return vec!["нет такого рецепта".to_string()];
+        };
+        crate::data::food::dish_requirements(def)
+            .into_iter()
+            .filter_map(|(idx, need)| {
+                let stock = self.player.inventory.food_count(idx);
+                if stock >= need {
+                    return None;
+                }
+                let name = crate::data::FOODS.get(idx).map(|f| f.name).unwrap_or("?");
+                Some(format!("{} {}/{}", name, stock, need))
+            })
+            .collect()
     }
 
     pub fn cook(&mut self, dish_idx: usize) -> Result<String, String> {
         let def = crate::data::DISHES
             .get(dish_idx)
             .ok_or("Нет такого рецепта")?;
-        // проверяем наличие по категориям
-        for cat in def.requires {
-            let needed = def.requires.iter().filter(|c| *c == cat).count() as u32;
-            let available: u32 = FOODS
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.category == *cat)
-                .map(|(i, _)| self.player.inventory.food_count(i))
-                .sum();
-            if available < needed {
+        // у каждого блюда свой список конкретных продуктов
+        for (idx, need) in crate::data::food::dish_requirements(def) {
+            let stock = self.player.inventory.food_count(idx);
+            if stock < need {
+                let name = crate::data::FOODS.get(idx).map(|f| f.name).unwrap_or("?");
                 return Err(format!(
-                    "Не хватает продуктов категории «{}» (нужно {}).",
-                    cat.name(),
-                    needed
+                    "Не хватает «{}» (нужно {}, есть {}).",
+                    name, need, stock
                 ));
             }
         }
-        for cat in def.requires {
-            self.player.inventory.take_any_food(1, Some(*cat));
+        for (idx, need) in crate::data::food::dish_requirements(def) {
+            self.player.inventory.take_food(idx, need);
         }
         self.player.inventory.add_dish(dish_idx, 1);
         let msg = format!("Приготовлено блюдо «{}».", def.name);
@@ -552,7 +681,7 @@ impl GameState {
         if !self.player.inventory.take(Resource::Water, 1) {
             return Err("Нет воды. Отправьте отряд к водопою.".into());
         }
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "water", |p| {
             p.care.hydration += 32.0;
             p.bond = (p.bond + 0.2).min(100.0);
             Ok(format!("{} пьёт вдоволь.", p.display_name()))
@@ -560,7 +689,7 @@ impl GameState {
     }
 
     pub fn play(&mut self, pet_id: u64) -> Result<String, String> {
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "play", |p| {
             if p.asleep {
                 return Err("Питомец спит. Сначала разбудите.".into());
             }
@@ -580,7 +709,7 @@ impl GameState {
     }
 
     pub fn pat(&mut self, pet_id: u64) -> Result<String, String> {
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "pat", |p| {
             p.care.joy += 7.0;
             p.bond = (p.bond + 1.2).min(100.0);
             p.hate_meter = (p.hate_meter - 0.4).max(0.0);
@@ -589,7 +718,7 @@ impl GameState {
     }
 
     pub fn wash(&mut self, pet_id: u64) -> Result<String, String> {
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "wash", |p| {
             p.care.hygiene += 42.0;
             p.care.vigor -= 5.0;
             p.care.joy -= 3.0;
@@ -598,7 +727,7 @@ impl GameState {
     }
 
     pub fn scold(&mut self, pet_id: u64) -> Result<String, String> {
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "scold", |p| {
             p.care.joy -= 18.0;
             p.bond = (p.bond - 4.0).max(0.0);
             p.hate_meter += 12.0;
@@ -610,7 +739,9 @@ impl GameState {
     }
 
     pub fn toggle_sleep(&mut self, pet_id: u64) -> Result<String, String> {
-        self.care_step(pet_id, |p| {
+        let going_to_sleep = self.pet(pet_id).map(|p| !p.asleep).unwrap_or(false);
+        let action = if going_to_sleep { "sleep" } else { "wake" };
+        self.care_step_tagged(pet_id, action, |p| {
             p.asleep = !p.asleep;
             let msg = if p.asleep {
                 format!("{} укладывается спать.", p.display_name())
@@ -629,7 +760,7 @@ impl GameState {
         let joy = toy.joy;
         let bond = toy.bond;
         let name = toy.name;
-        self.care_step(pet_id, |p| {
+        self.care_step_tagged(pet_id, "toy", |p| {
             if p.asleep {
                 return Err("Питомец спит — не до игрушек.".into());
             }
@@ -871,6 +1002,21 @@ impl GameState {
         self.player.inventory.take(Resource::Essence, req.essence);
         self.stats.evolutions += 1;
         self.log(msg.clone());
+        if self.is_in_squad(pet_id) {
+            let now = now_secs();
+            let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+            self.chronicle.say_now(
+                now,
+                Some(&name),
+                format!(
+                    "сменил облик — теперь он {}.",
+                    crate::pet::stage_name(stage_now)
+                ),
+                NoteKind::World,
+                crate::pet::Mood::Happy,
+                weather,
+            );
+        }
         if stage_now < crate::pet::MAX_STAGE {
             let next = crate::pet::evolution_requirements(stage_now);
             self.log(format!(
@@ -1608,6 +1754,38 @@ impl GameState {
                 self.log("Отряд потерпел поражение. Питомцы сильно устали…");
             }
 
+            // хроника боя: пишем от лица одного из участников
+            let now = now_secs();
+            let leader = battle
+                .squad
+                .first()
+                .and_then(|c| c.pet_id)
+                .and_then(|id| self.pet(id).map(|p| p.display_name().to_string()));
+            let foe = if battle.is_boss {
+                "босса"
+            } else {
+                "местных тварей"
+            };
+            let mood = match outcome {
+                Outcome::Victory => crate::pet::Mood::Happy,
+                Outcome::Defeat => crate::pet::Mood::Sad,
+                _ => crate::pet::Mood::Content,
+            };
+            let text = match outcome {
+                Outcome::Victory => format!("вышел победителем из схватки с {}.", foe),
+                Outcome::Defeat => format!("отступил, еле унеся лапы от {}.", foe),
+                _ => format!("отошёл в сторону, не доведя дело до драки с {}.", foe),
+            };
+            let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+            self.chronicle.say_now(
+                now,
+                leader.as_deref(),
+                text,
+                NoteKind::Battle,
+                mood,
+                weather,
+            );
+
             // последствия для ухода
             let penalty = if outcome == Outcome::Defeat {
                 10.0
@@ -1897,6 +2075,17 @@ impl GameState {
         if self.squad_pets().is_empty() {
             return "Соберите отряд из питомцев на экране «Отряд».".into();
         }
+        // непрочитанная почта — короткое дело, о ней стоит напомнить
+        let unread = crate::letters::unread_count(&self.mail);
+        if unread > 0 {
+            return format!(
+                "На почте {} непрочитанных — загляните в раздел «Почта».",
+                unread
+            );
+        }
+        if !self.treks.is_empty() {
+            return "Отряд на дальней дороге — выбирайте тропу в «Далёкий поход».".into();
+        }
         if self.player.inventory.count(Resource::Food) < 2 {
             return "Еда заканчивается — отправьте отряд по «Луговым тропам».".into();
         }
@@ -1907,6 +2096,438 @@ impl GameState {
         }
         "Всё хорошо! Загляните в магазин и на арену.".into()
     }
+
+    // ------------------------------------------------------- далёкие походы ---
+
+    /// Можно ли отправить отряд в этот маршрут: уровень и снаряжение.
+    pub fn route_status(&self, route_idx: usize) -> Result<(), String> {
+        let route = crate::trek::ROUTES.get(route_idx).ok_or("Нет такого маршрута")?;
+        let lvl = self.squad_avg_level();
+        if lvl < route.min_level as f32 {
+            return Err(format!(
+                "Нужен средний уровень отряда {} — сейчас {:.0}.",
+                route.min_level, lvl
+            ));
+        }
+        if !self.kit.has(route.needs) {
+            return Err(format!("Нужна вещь в сумке: {}.", route.needs.name()));
+        }
+        Ok(())
+    }
+
+    /// Отправиться в далёкий поход. Снаряжение не тратится на старт:
+    /// оно нужно только для отдельных троп.
+    pub fn start_trek(&mut self, route_idx: usize, now: u64) -> Result<String, String> {
+        let route = crate::trek::ROUTES.get(route_idx).ok_or("Нет такого маршрута")?;
+        self.route_status(route_idx)?;
+        let busy = self.pets_on_expedition();
+        let trek_ids: Vec<u64> = self.treks.iter().flat_map(|t| t.members.clone()).collect();
+        let members: Vec<u64> = self
+            .squad_members()
+            .into_iter()
+            .filter(|id| {
+                if busy.contains(id) || trek_ids.contains(id) {
+                    return false;
+                }
+                self.pet(*id).map(|p| p.can_expedition().is_ok()).unwrap_or(false)
+            })
+            .collect();
+        if members.is_empty() {
+            return Err("Отряду не из чего собрать поход: все заняты или устали.".into());
+        }
+        let id = self.new_id();
+        let seed = self.rng.next_u64();
+        let trek = Trek::new(id, route_idx, seed, members, now);
+        self.treks.push(trek);
+        let line = format!(
+            "Отряд уходит в далёкий поход «{}» — {} этапов.",
+            route.name, route.stages
+        );
+        self.log(line.clone());
+        let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+        self.chronicle.say_now(
+            now,
+            None,
+            format!("Отряд ушёл в далёкий поход «{}».", route.name),
+            NoteKind::Road,
+            crate::pet::Mood::Happy,
+            weather,
+        );
+        Ok(line)
+    }
+
+    /// Пройти этап далёкого похода выбором `choice`.
+    pub fn trek_step(&mut self, trek_id: u64, choice: usize, now: u64) -> Result<String, String> {
+        let idx = self
+            .treks
+            .iter()
+            .position(|t| t.id == trek_id)
+            .ok_or("Поход не найден")?;
+        if self.treks[idx].finished {
+            return Err("Поход уже завершён.".into());
+        }
+        if choice >= self.treks[idx].options.len() {
+            return Err("Нет такого варианта пути.".into());
+        }
+        let need = self.treks[idx].options[choice].needs;
+        if let Some(need) = need {
+            if !self.kit.take(need) {
+                return Err(format!("Тут нужна вещь: {}. Её нет в сумке.", need.name()));
+            }
+        }
+        let power = self.squad_avg_level().max(1.0) as u32;
+        let (lines, stage, total, done, members) = {
+            let trek = &mut self.treks[idx];
+            let lines = trek.advance(choice, power);
+            (lines, trek.stage, trek.total, trek.finished, trek.members.clone())
+        };
+        let mut text = format!("Этап {}/{}.", stage, total);
+        for l in &lines {
+            text.push('\n');
+            text.push_str(l);
+        }
+        // отряд устаёт на дороге
+        for id in &members {
+            if let Some(pet) = self.pet_mut(*id) {
+                pet.care.vigor = (pet.care.vigor - 3.0).max(0.0);
+                pet.care.clamp();
+            }
+        }
+        let weather = crate::chronicle::weather_tail(self.event.as_ref(), now);
+        let voice = self
+            .treks
+            .iter()
+            .find(|t| t.id == trek_id)
+            .and_then(|t| t.members.first().copied())
+            .and_then(|id| self.pet(id).map(|p| p.display_name().to_string()));
+        for line in &lines {
+            self.chronicle.say_now(
+                now,
+                voice.as_deref(),
+                line.clone(),
+                NoteKind::Road,
+                crate::pet::Mood::Content,
+                weather,
+            );
+        }
+        if done {
+            let report = self.finish_trek(trek_id, now)?;
+            self.log(report.clone());
+            return Ok(format!("{}\n{}", text, report));
+        }
+        Ok(text)
+    }
+
+    /// Завершить поход: выдать добычу и вернуть отряд.
+    pub fn finish_trek(&mut self, trek_id: u64, now: u64) -> Result<String, String> {
+        let pos = self
+            .treks
+            .iter()
+            .position(|t| t.id == trek_id)
+            .ok_or("Поход не найден")?;
+        let trek = self.treks.remove(pos);
+        let member_ids = trek.members.clone();
+        let mut report = format!(
+            "Далёкий поход «{}» завершён: +{} монет.",
+            trek.title, trek.coins
+        );
+        for (res, n) in &trek.loot {
+            if *res == Resource::Food {
+                self.grant_food(*n, &[]);
+            } else {
+                self.player.inventory.add(*res, *n);
+            }
+        }
+        self.player.inventory.add_coins(trek.coins);
+        self.stats.coins_earned += trek.coins;
+        for (idx, n) in &trek.food {
+            self.player.inventory.add_food(*idx, *n);
+        }
+        if !trek.food.is_empty() {
+            let total: u32 = trek.food.iter().map(|(_, n)| *n).sum();
+            report.push_str(&format!("\nПродукты ({}):", total));
+            for (idx, n) in trek.food.iter().take(6) {
+                report.push_str(&format!("\n  {} ×{}", crate::data::food::food_name(*idx), n));
+            }
+        }
+        if !trek.loot.is_empty() {
+            report.push_str("\nДобыча:");
+            for (res, n) in &trek.loot {
+                report.push_str(&format!("\n  {} ×{}", res.name(), n));
+            }
+        }
+        if !trek.gear_found.is_empty() {
+            let mut seen: Vec<crate::trek::GearKind> = Vec::new();
+            for g in &trek.gear_found {
+                if !seen.contains(g) {
+                    seen.push(*g);
+                    self.kit.add(*g, 1);
+                    report.push_str(&format!("\nНайдено снаряжение: {}", g.name()));
+                }
+            }
+        }
+        if let Some(artifact_id) = trek.artifact {
+            if self.player.inventory.add_artifact(artifact_id) {
+                let name = crate::data::artifact(artifact_id)
+                    .map(|a| a.name)
+                    .unwrap_or("реликвия");
+                report.push_str(&format!("\nНайдена реликвия «{}»!", name));
+            } else {
+                self.player.inventory.add_coins(400);
+                report.push_str("\nРеликвия уже была — торговец дал 400 монет.");
+            }
+        }
+        if trek.egg && self.eggs.len() < MAX_EGGS {
+            let bonus = self.event_bonus();
+            let egg = Egg::new(
+                self.new_id(),
+                if self.rng.chance(35.0) {
+                    crate::data::species::Rarity::Rare
+                } else {
+                    crate::data::species::Rarity::Common
+                },
+                &mut self.rng,
+                now,
+                bonus.elements,
+                bonus.bias(),
+            );
+            let title = egg.title().to_string();
+            self.eggs.push(egg);
+            report.push_str(&format!("\nНайдено яйцо: {}", title));
+        }
+        let hurt = trek.hurt;
+        for id in &member_ids {
+            if let Some(pet) = self.pet_mut(*id) {
+                pet.care.health = (pet.care.health - hurt * 0.4).max(0.0);
+                pet.care.vigor = (pet.care.vigor - 8.0).max(0.0);
+                pet.care.clamp();
+                pet.expeditions_done += 1;
+                pet.expedition_secs += 3 * crate::time::HOUR;
+            }
+            let mut extra = Vec::new();
+            if let Some(pet) = self.pet_mut(*id) {
+                let levels = pet.gain_exp(trek.exp.max(20));
+                if !levels.is_empty() {
+                    extra.push(format!(
+                        "{} достиг(ла) {} уровня!",
+                        pet.display_name(),
+                        levels.last().copied().unwrap()
+                    ));
+                    let learned = pet.refresh_abilities();
+                    if !learned.is_empty() {
+                        extra.push(format!("Новые приёмы: {}", learned.join(", ")));
+                    }
+                }
+            }
+            for line in extra {
+                report.push('\n');
+                report.push_str(&line);
+            }
+        }
+        self.stats.expeditions += 1;
+        self.chronicle.say_now(
+            now,
+            None,
+            format!("Отряд вернулся из далёкого похода «{}».", trek.title),
+            NoteKind::Road,
+            crate::pet::Mood::Happy,
+            None,
+        );
+        Ok(report)
+    }
+
+    /// Отменить далёкий поход — отряд возвращается без добычи.
+    pub fn cancel_trek(&mut self, trek_id: u64) -> Result<String, String> {
+        let pos = self
+            .treks
+            .iter()
+            .position(|t| t.id == trek_id)
+            .ok_or("Поход не найден")?;
+        let trek = self.treks.remove(pos);
+        Ok(format!(
+            "Отряд вернулся с полпути: «{}» прерван.",
+            trek.title
+        ))
+    }
+
+    /// Питомцы, свободные от всех видов походов.
+    pub fn trek_ready(&self) -> bool {
+        !self.treks.is_empty()
+    }
+
+    // -------------------------------------------------------- письма соседей ---
+
+    /// Выбрать ответ на письмо. `idx` — номер варианта.
+    pub fn answer_letter(&mut self, letter_id: u64, idx: usize, now: u64) -> Result<String, String> {
+        let pos = self
+            .mail
+            .iter()
+            .position(|l| l.id == letter_id)
+            .ok_or("Письмо не найдено")?;
+        if self.mail[pos].answered.is_some() {
+            return Err("На это письмо уже отвечено.".into());
+        }
+        let replies = self.mail[pos].options();
+        if idx >= replies.len() {
+            return Err("Нет такого варианта ответа.".into());
+        }
+        let reply = replies[idx].clone();
+        let from = self.mail[pos].from().to_string();
+        let power = self.mail[pos].power;
+        let mut out = format!("{}: «{}»", from, reply.label);
+        match reply.effect {
+            crate::letters::Effect::Nothing => {
+                out.push_str("\nСосед пожал плечами и ушёл.");
+            }
+            crate::letters::Effect::Coins(n) => {
+                self.player.inventory.add_coins(n);
+                out.push_str(&format!("\nПолучено {} монет.", n));
+            }
+            crate::letters::Effect::Res(res, n) => {
+                self.player.inventory.add(res, n);
+                out.push_str(&format!("\nПолучено: {} {} шт.", res.name(), n));
+            }
+            crate::letters::Effect::Food(idx, n) => {
+                self.player.inventory.add_food(idx, n);
+                out.push_str(&format!(
+                    "\nПолучено: {} ×{}",
+                    crate::data::food::food_name(idx),
+                    n
+                ));
+            }
+            crate::letters::Effect::Exp(n) => {
+                for pet in self.squads.iter().flat_map(|s| s.members.clone()).collect::<Vec<_>>() {
+                    if let Some(pet) = self.pet_mut(pet) {
+                        pet.gain_exp(n);
+                    }
+                }
+                out.push_str(&format!("\nОпыт отряда: +{}.", n));
+            }
+            crate::letters::Effect::Bond(n) => {
+                for id in self.squad_members() {
+                    if let Some(pet) = self.pet_mut(id) {
+                        pet.bond = (pet.bond + n).min(100.0);
+                    }
+                }
+                out.push_str("\nОтряд стал ближе друг к другу.");
+            }
+            crate::letters::Effect::Hurt(n) => {
+                for id in self.squad_members() {
+                    if let Some(pet) = self.pet_mut(id) {
+                        pet.care.health = (pet.care.health - n).max(1.0);
+                        pet.care.clamp();
+                    }
+                }
+                out.push_str("\nКто-то из отряда пострадал.");
+            }
+            crate::letters::Effect::LoanOut(res, n) => {
+                if self.player.inventory.count(res) >= n {
+                    self.player.inventory.take(res, n);
+                    self.debts.push((now + 2 * crate::time::DAY, res, n * 2));
+                    out.push_str(&format!(
+                        "\nВы одолжили {} {} — вернут вдвое через два дня.",
+                        n,
+                        res.name()
+                    ));
+                } else {
+                    out.push_str("\nОтдать было нечего, и разговор не состоялся.");
+                }
+            }
+            crate::letters::Effect::FoodOut(idx, n) => {
+                if self.player.inventory.take_food(idx, n) {
+                    self.player.inventory.add_coins(120);
+                    out.push_str("\nВы поделились едой — в ответ дали 120 монет.");
+                } else {
+                    out.push_str("\nТакой еды не нашлось, и вы развели руками.");
+                }
+            }
+        }
+        if let Some(l) = self.mail.get_mut(pos) {
+            l.answered = Some(idx);
+            l.read = true;
+        }
+        let _ = power;
+        self.log(out.clone());
+        Ok(out)
+    }
+
+    /// Приходят ли письма: не чаще раза в час, не больше трёх в сутки,
+    /// и только если на почте меньше двух непрочитанных.
+    pub fn deliver_letters(&mut self, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        if now < self.next_letter_at {
+            return out;
+        }
+        let day = now / crate::time::DAY;
+        if day != self.letter_day {
+            self.letter_day = day;
+            self.letters_today = 0;
+        }
+        let unread = crate::letters::unread_count(&self.mail);
+        if unread >= crate::letters::MAX_UNREAD || self.letters_today >= crate::letters::DAILY_MAX as u32 {
+            // ждём, пока разберут почту; в новый час попробуем снова
+            self.next_letter_at = now + crate::time::HOUR;
+            return out;
+        }
+        self.letter_seed = self
+            .letter_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let power = self.squad_avg_level().max(1.0) as u32;
+        let id = self.new_id();
+        let letter = Letter::new(id, self.letter_seed, power, now);
+        let title = letter.title();
+        self.mail.push(letter);
+        self.letters_today += 1;
+        // следующее письмо — через случайный час из трёх
+        let gap = self.rng.range(
+            crate::time::HOUR as i64,
+            (3 * crate::time::HOUR) as i64,
+        ) as u64;
+        self.next_letter_at = now + gap;
+        out.push(format!("В почтовый ящик упало письмо: «{}».", title));
+        out
+    }
+
+    /// Отметить письмо прочитанным.
+    pub fn read_letter(&mut self, letter_id: u64) {
+        if let Some(l) = self.mail.iter_mut().find(|l| l.id == letter_id) {
+            l.read = true;
+        }
+    }
+
+    /// Удалить разобранные письма.
+    pub fn clear_answered_mail(&mut self) -> usize {
+        let before = self.mail.len();
+        self.mail
+            .retain(|l| l.answered.is_none() && !l.read);
+        before - self.mail.len()
+    }
+
+    /// Начислить возврат по займам, срок которых подошёл.
+    fn settle_debts(&mut self, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        let mut due: Vec<(Resource, u32)> = Vec::new();
+        while i < self.debts.len() {
+            if self.debts[i].0 <= now {
+                let (_, res, n) = self.debts.remove(i);
+                due.push((res, n));
+            } else {
+                i += 1;
+            }
+        }
+        for (res, n) in due {
+            self.player.inventory.add(res, n);
+            out.push(format!(
+                "Сосед вернул долг: {} ×{}.",
+                res.name(),
+                n
+            ));
+        }
+        out
+    }
+
 }
 
 /// Категории еды, которые отряд любит и к которым тяготеют роли.

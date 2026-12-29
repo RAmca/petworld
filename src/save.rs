@@ -18,8 +18,9 @@ use crate::inventory::Inventory;
 use crate::pet::{AbilityInstance, Care, Pet, Role, Sex};
 use crate::rng::Rng;
 use crate::shop::Shop;
+use crate::trek::{Gear, Trek};
 
-pub const SAVE_VERSION: u32 = 6;
+pub const SAVE_VERSION: u32 = 7;
 
 /// Путь к сохранению по умолчанию: `./save/petworld.save`
 /// (можно переопределить переменной окружения `PETWORLD_SAVE`).
@@ -286,6 +287,46 @@ pub fn to_save(gs: &GameState) -> String {
     for offer in gs.shop.hourly.iter().chain(gs.shop.daily.iter()) {
         out.push_str(&format!("stock|{}|{}\n", offer.id, offer.stock));
     }
+    out.push_str(&format!("kit|{}\n", gs.kit.save_line()));
+    out.push_str(&format!(
+        "letters|{}|{}|{}|{}\n",
+        gs.next_letter_at, gs.letter_seed, gs.letter_day, gs.letters_today
+    ));
+    for l in &gs.mail {
+        out.push_str(&format!(
+            "letter|{}|{}|{}|{}|{}|{}|{}\n",
+            l.id,
+            l.kind.name(),
+            l.seed,
+            l.power,
+            l.created,
+            l.read as u8,
+            l.answered.map(|a| a as i64).unwrap_or(-1)
+        ));
+    }
+    for (due, res, n) in &gs.debts {
+        out.push_str(&format!("debt|{}|{}|{}\n", due, res.key(), n));
+    }
+    for line in gs.chronicle.save_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for t in &gs.treks {
+        let members: Vec<String> = t.members.iter().map(|m| m.to_string()).collect();
+        let picks: Vec<String> = t.picks.iter().map(|p| p.to_string()).collect();
+        out.push_str(&format!(
+            "trek|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            t.id,
+            t.route,
+            t.seed,
+            t.started,
+            t.stage,
+            members.join(","),
+            t.coins,
+            t.exp,
+            picks.join(",")
+        ));
+    }
     out
 }
 
@@ -344,6 +385,16 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         ritual_ready_at: 0,
         bred_pairs: Vec::new(),
         offline_report: Vec::new(),
+        chronicle: crate::chronicle::Chronicle::new(),
+        kit: Gear::starting(),
+        mail: Vec::new(),
+        last_letter_at: now,
+        letter_seed: 0x2545_F491_4F6C_DD1D,
+        treks: Vec::new(),
+        next_letter_at: now,
+        debts: Vec::new(),
+        letter_day: 0,
+        letters_today: 0,
     };
 
     let mut version = 0u32;
@@ -357,6 +408,11 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
         }
         let parts: Vec<&str> = line.split('|').collect();
         let tag = parts[0];
+        if tag == "chronicle" {
+            gs.chronicle
+                .load_line(&parts[1..].join("|"));
+            continue;
+        }
         let err = |msg: &str| format!("Ошибка в строке {}: {} ({})", lineno + 1, msg, line);
         match tag {
             "petworld" => {
@@ -707,6 +763,76 @@ pub fn from_save(text: &str) -> Result<GameState, String> {
                 let id = parts.get(1).unwrap_or(&"").to_string();
                 let stock: u32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
                 stocks.push((id, stock));
+            }
+
+            "kit" => {
+                gs.kit = Gear::default();
+                gs.kit.load_line(parts.get(1).copied().unwrap_or(""));
+            }
+            "letters" => {
+                gs.next_letter_at = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(now);
+                gs.letter_seed = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                gs.letter_day = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                gs.letters_today = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            "letter" => {
+                let kind = match parts.get(2).copied().unwrap_or("") {
+                    "загадка" => crate::letters::Kind::Riddle,
+                    "выбор" => crate::letters::Kind::Choice,
+                    "заём" => crate::letters::Kind::Loan,
+                    "гостинец" => crate::letters::Kind::Gift,
+                    _ => crate::letters::Kind::News,
+                };
+                let answered = parts
+                    .get(7)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
+                    .map(|v| v as usize);
+                gs.mail.push(crate::letters::Letter {
+                    id: parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    kind,
+                    seed: parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    power: parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(1),
+                    created: parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(now),
+                    read: parts.get(6).map(|v| *v == "1").unwrap_or(false),
+                    answered,
+                });
+            }
+            "debt" => {
+                let due = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let res = parts
+                    .get(2)
+                    .and_then(|v| Resource::parse(v))
+                    .unwrap_or(Resource::Water);
+                let n = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                gs.debts.push((due, res, n));
+            }
+            "trek" => {
+                let id = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let route = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let seed = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let started = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(now);
+                let stage = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let members = parse_u64_list(parts.get(6).copied().unwrap_or(""));
+                let power = gs.squad_avg_level().max(1.0) as u32;
+                let picks: Vec<usize> = parse_u64_list(parts.get(9).copied().unwrap_or(""))
+                    .into_iter()
+                    .map(|v| v as usize)
+                    .collect();
+                if route < crate::trek::ROUTES.len() {
+                    let mut t = Trek::new(id, route, seed, members, started);
+                    // Путь восстанавливается тем же seed и теми же выборами —
+                    // получается ровно то же состояние, что было до выхода.
+                    for pick in picks.into_iter().take(stage as usize) {
+                        if t.finished {
+                            break;
+                        }
+                        if pick < t.options.len() {
+                            t.advance(pick, power);
+                        }
+                    }
+                    gs.treks.push(t);
+                }
             }
             _ => {}
         }

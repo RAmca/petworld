@@ -109,13 +109,15 @@ impl Expedition {
         // Голод и жажда — главные ограничители роста, поэтому еды и воды
         // всегда приходит заметно больше, чем тратится.
         let t = kind.tilt;
-        let base = 1.0 + avg_level * 0.09;
+        // aвк-походы — про ресурсы и монеты, а не про еду: щедрость
+        // переехала в далёкие походы, где всё добывается руками
+        let base = 0.6 + avg_level * 0.045;
         let w = |tilt: Tilt, res_weight: f32| -> f32 {
             let tilt_weight = if t == tilt { 2.4 } else { 1.0 };
             base * res_weight * tilt_weight * scale
         };
-        add(&mut out.loot, Resource::Food, w(Tilt::Larder, 5.0) + w(t, 2.0));
-        add(&mut out.loot, Resource::Water, w(Tilt::Springs, 5.0) + w(t, 2.0));
+        add(&mut out.loot, Resource::Food, w(Tilt::Larder, 2.2) + w(t, 0.9));
+        add(&mut out.loot, Resource::Water, w(Tilt::Springs, 2.2) + w(t, 0.9));
         add(&mut out.loot, Resource::Herb, w(Tilt::Herbs, 3.0) + w(t, 1.2));
         add(&mut out.loot, Resource::Ore, w(Tilt::Ore, 3.0) + w(t, 1.0));
         add(&mut out.loot, Resource::Crystal, w(Tilt::Relics, 1.4) + w(t, 0.5));
@@ -130,9 +132,9 @@ impl Expedition {
         // успевать за прожорливостью отряда.
         {
             let focus_bonus = match t {
-                Tilt::Larder => 1.9,
-                Tilt::Springs | Tilt::Herbs => 1.25,
-                _ => 0.85,
+                Tilt::Larder => 0.95,
+                Tilt::Springs | Tilt::Herbs => 0.7,
+                _ => 0.45,
             };
             let picker_bonus: f32 = pets
                 .iter()
@@ -144,10 +146,10 @@ impl Expedition {
                 .filter_map(|p| p.role)
                 .filter_map(|r| r.food_bias())
                 .collect();
-            let amount = ((3.5 + avg_level * 0.45) * mult * focus_bonus
+            let amount = ((2.0 + avg_level * 0.22) * mult * focus_bonus
                 * (1.0 + picker_bonus)
                 * event_boost) as usize;
-            let amount = amount.clamp(3, 60);
+            let amount = amount.clamp(1, 24);
             for _ in 0..amount {
                 if let Some(idx) = roll_food_index(&mut rng, kind.element, &biases) {
                     if let Some(entry) = out.food.iter_mut().find(|(i, _)| *i == idx) {

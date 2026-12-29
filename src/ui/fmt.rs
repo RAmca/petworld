@@ -18,6 +18,7 @@ pub const DARKGRAY: &str = "\x1b[38;5;240m";
 pub const ORANGE: &str = "\x1b[38;5;216m";
 pub const BLUE: &str = "\x1b[38;5;111m";
 pub const PINK: &str = "\x1b[38;5;218m";
+pub const LAVENDER: &str = "\x1b[38;5;183m";
 
 static COLOR: AtomicBool = AtomicBool::new(true);
 
@@ -52,7 +53,7 @@ pub fn width() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(84);
-    cols.clamp(64, 100) - 2
+    cols.clamp(64, 150) - 2
 }
 
 /// Длина строки без ANSI-последовательностей.

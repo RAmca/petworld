@@ -762,9 +762,11 @@ fn favorite_food_gives_more_joy() {
 #[test]
 fn kitchen_cooks_dishes() {
     let mut gs = fresh_game();
-    // по одному продукту мяса и овощей
-    gs.player.inventory.add_food(0, 1);
-    gs.player.inventory.add_food(10, 1);
+    // рецепт «Сытное рагу» — говядина, картофель и морковь
+    for id in ["beef", "potato", "carrot"] {
+        let idx = petworld::data::food_index(id).unwrap();
+        gs.player.inventory.add_food(idx, 1);
+    }
     gs.cook(0).unwrap();
     assert_eq!(gs.player.inventory.dish_count(0), 1);
     let id = add_pet(&mut gs, Element::Fire, 5, 2);
@@ -831,8 +833,10 @@ fn own_abilities_are_unique_per_species() {
 #[test]
 fn cooking_eats_food_and_gives_a_dish() {
     let mut gs = fresh_game();
-    gs.player.inventory.add_food(0, 1);
-    gs.player.inventory.add_food(10, 1);
+    for id in ["beef", "potato", "carrot"] {
+        let idx = petworld::data::food_index(id).unwrap();
+        gs.player.inventory.add_food(idx, 1);
+    }
     let count_foods = |gs: &GameState| -> u32 {
         (0..petworld::data::FOODS.len())
             .map(|i| gs.player.inventory.food_count(i))
@@ -841,7 +845,11 @@ fn cooking_eats_food_and_gives_a_dish() {
     let foods_before = count_foods(&gs);
     let dishes_before = gs.player.inventory.dish_count(0);
     gs.cook(0).unwrap();
-    assert_eq!(count_foods(&gs), foods_before - 2, "рецепт съедает два продукта");
+    assert_eq!(
+        count_foods(&gs),
+        foods_before - 3,
+        "рецепт съедает ровно свои ингредиенты"
+    );
     assert_eq!(gs.player.inventory.dish_count(0), dishes_before + 1);
 }
 
@@ -926,4 +934,116 @@ fn arrows_switch_subtabs_everywhere() {
     ));
     assert_eq!(app.zone_cursor, zone_before, "карта не должна съезжать");
     assert_eq!(app.screen, Screen::Zones, "вкладка должна смениться");
+}
+
+/// Далёкий поход: этапы идут по одному, развилки генерируются заново,
+/// а весь путь заканчивается добычей.
+#[test]
+fn trek_walks_all_stages_to_the_end() {
+    use petworld::trek::{GearKind, ROUTES};
+    let mut gs = fresh_game();
+    let pid = add_pet(&mut gs, Element::Fire, 20, 3);
+    gs.squads[0].members = vec![pid];
+    let mut kit = petworld::trek::Gear::starting();
+    for g in GearKind::ALL {
+        kit.add(g, 5);
+    }
+    gs.kit = kit;
+    let now = gs.last_tick;
+    let route = ROUTES
+        .iter()
+        .position(|r| r.min_level <= 20)
+        .expect("должен быть маршрут для уровня 20");
+    gs.start_trek(route, now).expect("поход начинается");
+    let id = gs.treks[0].id;
+    let total = gs.treks[0].total;
+    assert!(!gs.treks[0].options.is_empty(), "на старте есть развилка");
+    for _ in 0..total {
+        gs.trek_step(id, 0, now).expect("этап проходится");
+    }
+    assert!(gs.treks.is_empty(), "по завершении поход убирается");
+}
+
+/// Снаряжение в сумке и на тропе: путь с требованием закрыт без вещи.
+#[test]
+fn trek_gate_needs_gear_in_kit() {
+    use petworld::trek::Gear;
+    let mut kit = Gear::default();
+    kit.add(petworld::trek::GearKind::Rope, 2);
+    assert!(kit.has(petworld::trek::GearKind::Rope));
+    assert!(kit.take(petworld::trek::GearKind::Rope));
+    assert!(kit.take(petworld::trek::GearKind::Rope));
+    assert!(!kit.take(petworld::trek::GearKind::Rope));
+    assert!(!kit.has(petworld::trek::GearKind::Rope));
+    let line = kit.save_line();
+    let mut back = Gear::default();
+    back.load_line(&line);
+    assert_eq!(back.count(petworld::trek::GearKind::Rope), 0);
+}
+
+/// Хроника пишет не чаще раза в 30 секунд и хранит не больше 20 строк.
+#[test]
+fn chronicle_respects_rate_limit_and_capacity() {
+    use petworld::chronicle::{Chronicle, Kind, MAX_LINES, MIN_GAP};
+    use petworld::pet::Mood;
+    let mut cr = Chronicle::new();
+    let now = 10_000u64;
+    assert!(cr.say(now, Some("Тест"), "первая", Kind::Care, Mood::Happy, None));
+    assert!(
+        !cr.say(now + MIN_GAP - 1, Some("Тест"), "слишком рано", Kind::Care, Mood::Happy, None),
+        "быстрее MIN_GAP писать нельзя"
+    );
+    assert!(cr.say(now + MIN_GAP, Some("Тест"), "вторая", Kind::Care, Mood::Happy, None));
+    for i in 0..60 {
+        cr.say_now(now + 1000 + i, Some("Тест"), "строка", Kind::World, Mood::Content, None);
+    }
+    assert!(cr.recent(MAX_LINES).len() <= MAX_LINES);
+}
+
+/// Письма не приходят сверх двух непрочитанных.
+#[test]
+fn mail_waits_when_two_letters_unread() {
+    use petworld::letters::{unread_count, MAX_UNREAD};
+    let mut gs = fresh_game();
+    add_pet(&mut gs, Element::Water, 10, 3);
+    let mut now = gs.last_tick;
+    gs.last_letter_at = 0;
+    for _ in 0..20 {
+        now += 2 * petworld::time::HOUR;
+        gs.deliver_letters(now);
+    }
+    assert!(
+        unread_count(&gs.mail) <= MAX_UNREAD,
+        "почта не должна пухнуть: {} писем",
+        unread_count(&gs.mail)
+    );
+}
+
+/// Далёкий поход восстанавливается из сохранения вместе с текущим этапом.
+#[test]
+fn trek_survives_save_and_load() {
+    use petworld::trek::GearKind;
+    let mut gs = fresh_game();
+    let pid = add_pet(&mut gs, Element::Earth, 30, 4);
+    gs.squads[0].members = vec![pid];
+    let mut kit = petworld::trek::Gear::starting();
+    for g in GearKind::ALL {
+        kit.add(g, 3);
+    }
+    gs.kit = kit;
+    let now = gs.last_tick;
+    let route = petworld::trek::ROUTES
+        .iter()
+        .position(|r| r.min_level <= 30)
+        .unwrap();
+    gs.start_trek(route, now).unwrap();
+    let id = gs.treks[0].id;
+    gs.trek_step(id, 0, now).unwrap();
+    let stage = gs.treks[0].stage;
+    let text = to_save(&gs);
+    let mut back = from_save(&text).expect("сохранение читается");
+    assert_eq!(back.treks.len(), 1, "поход должен пережить перезагрузку");
+    assert_eq!(back.treks[0].stage, stage);
+    assert_eq!(back.treks[0].seed, gs.treks[0].seed);
+    back.trek_step(id, 0, now).expect("поход продолжается после загрузки");
 }

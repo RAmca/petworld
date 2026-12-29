@@ -141,6 +141,12 @@ pub static FOODS: &[FoodDef] = &[
     food!("marmalade", "Мармелад", Sweets, 11.0, 23.0, 0.12),
     food!("caramel", "Карамель", Sweets, 10.0, 22.0, 0.12),
     food!("syrup", "Сироп", Sweets, 9.0, 21.0, 0.20),
+    // пополнение 0.8.0: травы с холмов и болот, горная ягода и смола
+    food!("aronia", "Арония", Fruits, 14.0, 18.0, 0.12),
+    food!("quince", "Айва", Fruits, 18.0, 15.0, 0.14),
+    food!("cattail", "Рогоз", Vegetables, 12.0, 8.0, 0.22),
+    food!("sorrel", "Щавель", Vegetables, 10.0, 12.0, 0.16),
+    food!("gjetost", "Бурый сыр", Meat, 24.0, 16.0, 0.15),
 ];
 
 pub fn food(id: &str) -> Option<&'static FoodDef> {
@@ -149,6 +155,16 @@ pub fn food(id: &str) -> Option<&'static FoodDef> {
 
 pub fn food_index(id: &str) -> Option<usize> {
     FOODS.iter().position(|f| f.id == id)
+}
+
+/// Название продукта по индексу (для хроники и отчётов).
+pub fn food_name(idx: usize) -> &'static str {
+    FOODS.get(idx).map(|f| f.name).unwrap_or("продукт")
+}
+
+/// Название блюда по индексу.
+pub fn dish_name(idx: usize) -> &'static str {
+    DISHES.get(idx).map(|d| d.name).unwrap_or("блюдо")
 }
 
 /// Индекс первого продукта категории (для удобных диапазонов).
@@ -166,8 +182,8 @@ pub struct DishDef {
     pub id: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
-    /// Категории, которые нужны для готовки.
-    pub requires: &'static [FoodCategory],
+    /// Конкретные продукты из `FOODS` (по одному пункту на порцию).
+    pub needs: &'static [&'static str],
     pub satiety: f32,
     pub joy: f32,
     pub health: f32,
@@ -175,12 +191,12 @@ pub struct DishDef {
 }
 
 macro_rules! dish {
-    ($id:literal, $name:literal, $desc:literal, [$($cat:ident),+], $sat:literal, $joy:literal, $hp:literal, $bond:literal) => {
+    ($id:literal, $name:literal, $desc:literal, [$($item:literal),+], $sat:literal, $joy:literal, $hp:literal, $bond:literal) => {
         DishDef {
             id: $id,
             name: $name,
             desc: $desc,
-            requires: &[$(FoodCategory::$cat),+],
+            needs: &[$($item),+],
             satiety: $sat,
             joy: $joy,
             health: $hp,
@@ -190,56 +206,32 @@ macro_rules! dish {
 }
 
 pub static DISHES: &[DishDef] = &[
-    DishDef {
-        id: "stew",
-        name: "Сытное рагу",
-        desc: "Мясо и овощи, томлёные до мягкости.",
-        requires: &[FoodCategory::Meat, FoodCategory::Vegetables],
-        satiety: 62.0,
-        joy: 18.0,
-        health: 6.0,
-        bond: 2.0,
-    },
-    DishDef {
-        id: "salad",
-        name: "Фруктовый салат",
-        desc: "Два фрукта, нарезанные ровно и красиво.",
-        requires: &[FoodCategory::Fruits, FoodCategory::Fruits],
-        satiety: 30.0,
-        joy: 40.0,
-        health: 2.0,
-        bond: 3.0,
-    },
-    DishDef {
-        id: "porridge",
-        name: "Каша с мёдом",
-        desc: "Согревает и возвращает силы.",
-        requires: &[FoodCategory::Grains, FoodCategory::Sweets],
-        satiety: 45.0,
-        joy: 30.0,
-        health: 5.0,
-        bond: 3.0,
-    },
-    DishDef {
-        id: "feast",
-        name: "Пир на весь отряд",
-        desc: "Мясо, крупа и овощи — праздник для всех.",
-        requires: &[
-            FoodCategory::Meat,
-            FoodCategory::Grains,
-            FoodCategory::Vegetables,
-        ],
-        satiety: 72.0,
-        joy: 52.0,
-        health: 14.0,
-        bond: 5.0,
-    },
-    // --------------------------------------------------------- ещё двадцать
+    // ------------------------------------------------------------ сытное ---
+    dish!(
+        "stew",
+        "Сытное рагу",
+        "Говядина и коренья, томлённые до мягкости.",
+        ["beef", "potato", "carrot"],
+        62.0,
+        18.0,
+        6.0,
+        2.0
+    ),
+    dish!(
+        "feast",
+        "Пир на весь отряд",
+        "Мясо, рис и морковь — праздник для всех.",
+        ["beef", "rice", "carrot"],
+        72.0,
+        52.0,
+        14.0,
+        5.0
+    ),
     dish!(
         "broth",
         "Костный бульон",
         "Долго варится, но поднимает на ноги даже больного.",
-        [Meat, Meat],
+        ["beef", "beef"],
         58.0,
         12.0,
         14.0,
@@ -248,8 +240,8 @@ pub static DISHES: &[DishDef] = &[
     dish!(
         "kebab",
         "Походный шашлык",
-        "Мясо на углях. Пахнет так, что сбегается весь лагерь.",
-        [Meat, Vegetables],
+        "Свинина с перцем на углях. Сбегается весь лагерь.",
+        ["pork", "pepper"],
         54.0,
         34.0,
         4.0,
@@ -258,18 +250,129 @@ pub static DISHES: &[DishDef] = &[
     dish!(
         "hunt_cut",
         "Охотничий нарез",
-        "Сытно, просто, по-походному. Охотники делят поровну.",
-        [Meat, Meat, Meat],
+        "Оленина, просто и по-походному. Делится поровну.",
+        ["venison", "venison", "venison"],
         76.0,
         20.0,
         8.0,
         2.0
     ),
     dish!(
+        "meat_grain",
+        "Мясо с крупой",
+        "Курица и гречка. Классика, что не надоест.",
+        ["chicken", "buckwheat"],
+        64.0,
+        26.0,
+        10.0,
+        3.0
+    ),
+    dish!(
+        "buckwheat_meat",
+        "Индейка с гречкой",
+        "Нежирное мясо и рассыпчатая крупа.",
+        ["turkey", "buckwheat"],
+        58.0,
+        24.0,
+        12.0,
+        3.0
+    ),
+    dish!(
+        "venison_steak",
+        "Оленина на камнях",
+        "Запечена прямо на разогретом камне у костра.",
+        ["venison", "pepper"],
+        66.0,
+        30.0,
+        10.0,
+        4.0
+    ),
+    dish!(
+        "fish_soup",
+        "Уха по-походному",
+        "Рыба, картошка и лук — варится в одном котле.",
+        ["fish", "potato", "onion"],
+        48.0,
+        26.0,
+        12.0,
+        3.0
+    ),
+    dish!(
+        "shepherd_soup",
+        "Похлёбка пастуха",
+        "Баранина с ячменём и луком. Согревает до костей.",
+        ["mutton", "barley", "onion"],
+        52.0,
+        20.0,
+        10.0,
+        3.0
+    ),
+    dish!(
+        "hearty_pie",
+        "Сытный мясной пирог",
+        "Корочка из пшеницы, внутри говядина.",
+        ["wheat", "beef", "beef"],
+        74.0,
+        32.0,
+        14.0,
+        4.0
+    ),
+    dish!(
+        "full_pot",
+        "Полный котёл",
+        "Свинина, картофель, рис и груша — всего понемногу.",
+        ["pork", "potato", "rice", "pear"],
+        80.0,
+        50.0,
+        16.0,
+        5.0
+    ),
+    dish!(
+        "forest_feast",
+        "Лесное угощение",
+        "Кролик с капустой, дважды тушёной.",
+        ["rabbit", "cabbage", "cabbage"],
+        68.0,
+        36.0,
+        12.0,
+        4.0
+    ),
+    dish!(
+        "royal_table",
+        "Королевский стол",
+        "Говядина, виноград и шоколад — пир достойный прайма.",
+        ["beef", "grapes", "chocolate"],
+        70.0,
+        62.0,
+        14.0,
+        6.0
+    ),
+    // -------------------------------------------------------- растительное ---
+    dish!(
+        "salad",
+        "Фруктовый салат",
+        "Яблоко и банан, нарезанные ровно и красиво.",
+        ["apple", "banana"],
+        30.0,
+        40.0,
+        2.0,
+        3.0
+    ),
+    dish!(
+        "garden_salad",
+        "Летний салат",
+        "Огурец, помидор и перец — прямо с грядки.",
+        ["cucumber", "tomato", "pepper"],
+        32.0,
+        30.0,
+        6.0,
+        2.0
+    ),
+    dish!(
         "veg_casserole",
         "Овощная запеканка",
-        "Печётся в углях, пока отряд отдыхает.",
-        [Vegetables, Vegetables],
+        "Картофель с тыквой печётся, пока отряд отдыхает.",
+        ["potato", "pumpkin"],
         42.0,
         22.0,
         8.0,
@@ -278,10 +381,20 @@ pub static DISHES: &[DishDef] = &[
     dish!(
         "root_stew",
         "Корневой суп",
-        "Всё, что нашлось на грядке, — в один котёл.",
-        [Vegetables, Grains],
+        "Морковь, картофель и рис — всё в один котёл.",
+        ["carrot", "potato", "rice"],
         50.0,
         18.0,
+        10.0,
+        2.0
+    ),
+    dish!(
+        "beet_soup",
+        "Свекольник",
+        "Свёкла и капуста дают густой бордовый цвет.",
+        ["beet", "cabbage", "potato"],
+        44.0,
+        22.0,
         10.0,
         2.0
     ),
@@ -289,67 +402,129 @@ pub static DISHES: &[DishDef] = &[
         "pumpkin_soup",
         "Тыквенный крем-суп",
         "Тёплый, сладковатый, уютный.",
-        [Vegetables, Sweets],
+        ["pumpkin", "honey"],
         44.0,
         32.0,
         6.0,
         3.0
     ),
+    // ------------------------------------------------------------- крупы ---
     dish!(
-        "fruit_pie",
-        "Фруктовый пирог",
-        "Корка хрустит, начинка тает.",
-        [Fruits, Grains],
-        48.0,
-        46.0,
-        4.0,
-        4.0
-    ),
-    dish!(
-        "jam_toast",
-        "Тост с вареньем",
-        "Быстро, сладко и всегда в радость.",
-        [Grains, Sweets],
-        38.0,
-        42.0,
-        3.0,
+        "porridge",
+        "Каша с мёдом",
+        "Овсянка и мёд. Согревает и возвращает силы.",
+        ["oats", "honey"],
+        45.0,
+        30.0,
+        5.0,
         3.0
-    ),
-    dish!(
-        "fruit_smoothie",
-        "Фруктовый смузи",
-        "Взбитые фрукты. Бодрит лучше сна.",
-        [Fruits, Fruits, Sweets],
-        36.0,
-        54.0,
-        6.0,
-        4.0
-    ),
-    dish!(
-        "energy_bar",
-        "Походный батончик",
-        "Крупа и сладость, спрессованные в дорогу.",
-        [Grains, Sweets],
-        34.0,
-        38.0,
-        8.0,
-        2.0
     ),
     dish!(
         "honey_bread",
         "Медовый хлеб",
         "Тяжёлый, тёплый, пахнет детством.",
-        [Grains, Grains, Sweets],
+        ["wheat", "wheat", "honey"],
         66.0,
         44.0,
         10.0,
         4.0
     ),
     dish!(
+        "jam_toast",
+        "Тост с вареньем",
+        "Быстро, сладко и всегда в радость.",
+        ["wheat", "jam"],
+        38.0,
+        42.0,
+        3.0,
+        3.0
+    ),
+    dish!(
+        "energy_bar",
+        "Походный батончик",
+        "Овёс и карамель, спрессованные в дорогу.",
+        ["oats", "caramel"],
+        34.0,
+        38.0,
+        8.0,
+        2.0
+    ),
+    dish!(
+        "garden_porridge",
+        "Садовая каша",
+        "Пшено, морковь и яблоко для аромата.",
+        ["millet", "carrot", "apple"],
+        56.0,
+        34.0,
+        12.0,
+        4.0
+    ),
+    dish!(
+        "roast_corn",
+        "Кукуруза в углях",
+        "Два початка, запечённых до золотистой корочки.",
+        ["corn", "corn"],
+        38.0,
+        34.0,
+        4.0,
+        3.0
+    ),
+    // --------------------------------------------------------- сладкое ---
+    dish!(
+        "fruit_pie",
+        "Фруктовый пирог",
+        "Яблоко в пшеничной корке. Корка хрустит.",
+        ["apple", "wheat"],
+        48.0,
+        46.0,
+        4.0,
+        4.0
+    ),
+    dish!(
+        "plum_pie",
+        "Пирог со сливой",
+        "Слива даёт кислинку, рожь — плотную корку.",
+        ["plum", "rye"],
+        46.0,
+        42.0,
+        4.0,
+        4.0
+    ),
+    dish!(
+        "fruit_smoothie",
+        "Фруктовый смузи",
+        "Банан, персик и мёд. Бодрит лучше сна.",
+        ["banana", "peach", "honey"],
+        36.0,
+        54.0,
+        6.0,
+        4.0
+    ),
+    dish!(
+        "watermelon_fresh",
+        "Арбузный фреш",
+        "Арбуз с киви — прохлада в жаркий день.",
+        ["watermelon", "kiwi"],
+        26.0,
+        48.0,
+        6.0,
+        4.0
+    ),
+    dish!(
+        "melon_dessert",
+        "Дынный десерт",
+        "Дыня под сиропом, подаётся холодной.",
+        ["melon", "syrup"],
+        28.0,
+        44.0,
+        3.0,
+        4.0
+    ),
+    dish!(
         "candy_apple",
         "Яблоко в карамели",
         "Праздник на палочке.",
-        [Fruits, Sweets],
+        ["apple", "caramel"],
         26.0,
         48.0,
         2.0,
@@ -358,84 +533,174 @@ pub static DISHES: &[DishDef] = &[
     dish!(
         "cream_dessert",
         "Сливочный десерт",
-        "Нежный, сладкий, опасный для диеты.",
-        [Sweets, Sweets],
+        "Пирожное под сиропом. Нежный и опасный для диеты.",
+        ["cake", "syrup"],
         30.0,
         56.0,
         3.0,
         4.0
     ),
     dish!(
-        "meat_grain",
-        "Мясо с крупой",
-        "Классика, которая никогда не надоест.",
-        [Meat, Grains],
-        64.0,
-        26.0,
-        10.0,
-        3.0
-    ),
-    dish!(
-        "garden_porridge",
-        "Садовая каша",
-        "Крупа, овощи и фрукт для аромата.",
-        [Grains, Vegetables, Fruits],
-        56.0,
-        34.0,
-        12.0,
-        4.0
-    ),
-    dish!(
-        "royal_table",
-        "Королевский стол",
-        "Мясо, фрукт и сладость — пир, достойный прайма.",
-        [Meat, Fruits, Sweets],
-        70.0,
-        62.0,
-        14.0,
-        6.0
-    ),
-    dish!(
-        "forest_feast",
-        "Лесное угощение",
-        "Всё из леса: мясо, овощи и травяная крупа.",
-        [Meat, Vegetables, Vegetables],
-        68.0,
-        36.0,
-        12.0,
-        4.0
-    ),
-    dish!(
-        "full_pot",
-        "Полный котёл",
-        "Когда всего понемногу — получается идеально.",
-        [Meat, Vegetables, Grains, Fruits],
-        80.0,
-        50.0,
-        16.0,
-        5.0
-    ),
-    dish!(
         "sweet_dream",
         "Сладкий сон",
-        "Фрукты, крупа и сладость перед отдыхом.",
-        [Fruits, Grains, Sweets],
+        "Персик, рис и мёд перед отдыхом.",
+        ["peach", "rice", "honey"],
         52.0,
         58.0,
         10.0,
         5.0
     ),
+    // --------------------------------------------------- пополнение 0.8.0 ---
     dish!(
-        "hearty_pie",
-        "Сытный мясной пирог",
-        "Корочка из крупы, внутри мясо и овощи.",
-        [Grains, Meat, Meat],
-        74.0,
-        32.0,
-        14.0,
+        "quince_pie",
+        "Пирог с айвой",
+        "Айва и мёд под тонким тестом.",
+        ["quince", "wheat", "honey"],
+        44.0,
+        40.0,
+        5.0,
+        3.0
+    ),
+    dish!(
+        "brown_cheese_toast",
+        "Тост с бурым сыром",
+        "Сыр карамелизуется на огне до корочки.",
+        ["gjetost", "wheat", "honey"],
+        50.0,
+        36.0,
+        8.0,
+        3.0
+    ),
+    dish!(
+        "aronia_jam",
+        "Ароновое варенье",
+        "Тёмное, терпкое, с лёгкой горчинкой.",
+        ["aronia", "honey"],
+        22.0,
+        38.0,
+        4.0,
+        3.0
+    ),
+    dish!(
+        "sorrel_soup",
+        "Щи из щавеля",
+        "Кислые щи с яйцом и кореньями.",
+        ["sorrel", "cabbage", "potato", "onion"],
+        56.0,
+        22.0,
+        10.0,
+        2.0
+    ),
+    dish!(
+        "cattail_porridge",
+        "Каша с рогозом",
+        "Скромно, но сытно: рогоз и молоко.",
+        ["cattail", "oats", "honey"],
+        54.0,
+        16.0,
+        9.0,
+        2.0
+    ),
+    dish!(
+        "hunter_stew",
+        "Охотничья похлёбка",
+        "Что было в сумке, то и в котле.",
+        ["rabbit", "sorrel", "onion", "pepper"],
+        64.0,
+        30.0,
+        12.0,
+        3.0
+    ),
+    dish!(
+        "cheese_plate",
+        "Сырная тарелка",
+        "Три сыра, хлеб и горсть ягод.",
+        ["gjetost", "wheat", "aronia", "apple"],
+        48.0,
+        44.0,
+        7.0,
         4.0
     ),
+    dish!(
+        "berry_compote",
+        "Ягодный компот",
+        "Арония с яблоком — питьё на весь день.",
+        ["aronia", "apple", "honey"],
+        24.0,
+        42.0,
+        6.0,
+        3.0
+    ),
+    dish!(
+        "quince_meat",
+        "Мясо с айвой",
+        "Тушёное мясо, айва и тмин.",
+        ["mutton", "quince", "onion"],
+        60.0,
+        34.0,
+        9.0,
+        3.0
+    ),
+    dish!(
+        "herb_tea_cake",
+        "Травяной пирог",
+        "Щавель и морковь в тесте — вкус странный, но бодрит.",
+        ["sorrel", "wheat", "honey", "carrot"],
+        38.0,
+        46.0,
+        8.0,
+        5.0
+    ),
 ];
+
+/// Индексы продуктов в `FOODS`, которых требует блюдо.
+pub fn dish_needs(def: &DishDef) -> Vec<usize> {
+    def.needs
+        .iter()
+        .filter_map(|id| food_index(id))
+        .collect()
+}
+
+/// Сколько каждого продукта нужно: `(индекс продукта, количество)`.
+pub fn dish_requirements(def: &DishDef) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for idx in dish_needs(def) {
+        match out.iter_mut().find(|(i, _)| *i == idx) {
+            Some(entry) => entry.1 += 1,
+            None => out.push((idx, 1)),
+        }
+    }
+    out
+}
+
+/// Насколько блюдо готово к варке.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DishReady {
+    /// Все продукты есть — можно готовить.
+    Ready,
+    /// Часть продуктов есть, часть не хватает.
+    Partial,
+    /// Ни одного нужного продукта нет.
+    Missing,
+}
+
+impl DishReady {
+    pub fn color(self) -> &'static str {
+        match self {
+            DishReady::Ready => "\x1b[38;5;114m",
+            DishReady::Partial => "\x1b[38;5;221m",
+            DishReady::Missing => "\x1b[38;5;203m",
+        }
+    }
+
+    pub fn mark(self) -> &'static str {
+        match self {
+            DishReady::Ready => "●",
+            DishReady::Partial => "◐",
+            DishReady::Missing => "○",
+        }
+    }
+}
 
 pub fn dish(id: &str) -> Option<&'static DishDef> {
     DISHES.iter().find(|d| d.id == id)
@@ -452,12 +717,12 @@ mod tests {
 
     #[test]
     fn five_categories_ten_items_each() {
-        assert_eq!(FOODS.len(), 50);
+        // 0.8.0 добавила пять продуктов сверх базовых десяти в категории
+        assert_eq!(FOODS.len(), 55);
         for cat in FoodCategory::ALL {
-            assert_eq!(
-                by_category(cat).len(),
-                10,
-                "у категории {} не 10 блюд",
+            assert!(
+                by_category(cat).len() >= 10,
+                "у категории {} меньше десяти продуктов",
                 cat.name()
             );
         }
@@ -471,16 +736,47 @@ mod tests {
 
     #[test]
     fn dishes_count_and_recipes() {
-        assert_eq!(DISHES.len(), 24, "блюд должно быть двадцать четыре");
+        assert_eq!(DISHES.len(), 44, "блюд должно быть сорок четыре");
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         for d in DISHES {
             assert!(ids.insert(d.id), "дубль блюда {}", d.id);
             assert!(names.insert(d.name), "дубль названия {}", d.name);
-            assert!(!d.requires.is_empty(), "у блюда {} нет рецепта", d.id);
-            assert!(d.requires.len() <= 4);
+            assert!(!d.needs.is_empty(), "у блюда {} нет рецепта", d.id);
+            assert!(d.needs.len() <= 4);
             assert!(d.satiety > 0.0);
             assert!(dish_index(d.id).is_some());
+        }
+    }
+
+    #[test]
+    fn every_dish_needs_known_products() {
+        for d in DISHES {
+            for id in d.needs {
+                assert!(
+                    food(id).is_some(),
+                    "блюдо {} требует неизвестный продукт {}",
+                    d.id,
+                    id
+                );
+            }
+            let req = dish_requirements(d);
+            assert_eq!(
+                req.iter().map(|(_, n)| *n).sum::<u32>(),
+                d.needs.len() as u32,
+                "рецепт {} потерял ингредиенты",
+                d.id
+            );
+        }
+    }
+
+    #[test]
+    fn dishes_have_distinct_recipes() {
+        let mut seen = HashSet::new();
+        for d in DISHES {
+            let mut key: Vec<&str> = d.needs.to_vec();
+            key.sort_unstable();
+            assert!(seen.insert(key.join("+")), "дубль рецепта у блюда {}", d.id);
         }
     }
 
@@ -497,9 +793,9 @@ mod tests {
 
     #[test]
     fn dishes_are_defined() {
-        assert_eq!(DISHES.len(), 24);
+        assert_eq!(DISHES.len(), 44);
         for d in DISHES {
-            assert!(!d.requires.is_empty());
+            assert!(!d.needs.is_empty());
             assert!(d.satiety > 0.0 && d.joy > 0.0);
         }
     }
