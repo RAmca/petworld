@@ -50,7 +50,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          # Три задания матрицы стартуют одновременно: все видят, что релиза
+          # ещё нет, и все бросаются его создавать. Проигравшие получают
+          # «422 Release.tag_name already exists» — это не ошибка, релиз уже
+          # создан соседом, поэтому глотаем код возврата.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --notes "PetWorld $TAG"
+            gh release create "$TAG" --title "$TAG" --notes "PetWorld $TAG" || true
           fi
           gh release upload "$TAG" "${{ matrix.artifact }}" --clobber
